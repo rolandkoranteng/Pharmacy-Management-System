@@ -1,0 +1,394 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "windows"]
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id               String    @id @default(cuid())
+  fullName         String
+  username         String    @unique
+  passwordHash     String
+  recoveryCodeHash String?
+  role             String    @default("CASHIER") // ADMIN | PHARMACIST | CASHIER
+  isActive         Boolean   @default(true)
+  lastLoginAt      DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  sales               Sale[]
+  stockMovements      StockMovement[]
+  prescriptions       Prescription[]
+  auditLogs           AuditLog[]
+  sessions            AuthSession[]
+  passwordResetTokens PasswordResetToken[]
+  notificationStates  NotificationState[]
+
+  @@index([role])
+}
+
+model AuthSession {
+  id         String   @id @default(cuid())
+  userId     String
+  tokenHash  String   @unique
+  rememberMe Boolean  @default(false)
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Category {
+  id          String     @id @default(cuid())
+  name        String     @unique
+  description String     @default("")
+  active      Boolean    @default(true)
+  medicines   Medicine[]
+}
+
+model Medicine {
+  id                   String   @id @default(cuid())
+  name                 String
+  genericName          String
+  brandName            String   @default("")
+  sku                  String   @unique
+  categoryId           String
+  description          String   @default("")
+  dosageForm           String
+  unit                 String   @default("Strip (10s)")
+  strength             String   @default("")
+  barcode              String?  @unique
+  costPrice            Int      // Stored in integer pesewas
+  sellingPrice         Int      // Stored in integer pesewas
+  reorderLevel         Int      @default(20)
+  requiresPrescription Boolean  @default(false)
+  manufacturer         String   @default("")
+  isActive             Boolean  @default(true)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  category          Category           @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  batches           MedicineBatch[]
+  saleItems         SaleItem[]
+  purchaseItems     PurchaseItem[]
+  stockMovements    StockMovement[]
+  prescriptionItems PrescriptionItem[]
+
+  @@index([categoryId])
+  @@index([name])
+}
+
+model MedicineBatch {
+  id           String   @id @default(cuid())
+  medicineId   String
+  batchNumber  String
+  expiryDate   DateTime
+  quantity     Int      @default(0)
+  costPrice    Int      // integer pesewas
+  sellingPrice Int      // integer pesewas
+  supplierId   String?
+  receivedDate DateTime @default(now())
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  medicine       Medicine        @relation(fields: [medicineId], references: [id], onDelete: Cascade)
+  supplier       Supplier?       @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  saleItems      SaleItem[]
+  stockMovements StockMovement[]
+
+  @@unique([medicineId, batchNumber])
+  @@index([medicineId, expiryDate])
+}
+
+model Supplier {
+  id            String   @id @default(cuid())
+  name          String
+  contactPerson String
+  phone         String
+  email         String   @default("")
+  address       String   @default("")
+  licenseNo     String   @default("")
+  paymentTerms  String   @default("Net 30 Days")
+  createdAt     DateTime @default(now())
+
+  purchases Purchase[]
+  batches   MedicineBatch[]
+}
+
+model Customer {
+  id        String   @id @default(cuid())
+  fullName  String
+  phone     String
+  email     String   @default("")
+  address   String   @default("")
+  allergies String   @default("None known")
+  notes     String   @default("")
+  createdAt DateTime @default(now())
+
+  sales         Sale[]
+  prescriptions Prescription[]
+
+  @@index([fullName])
+}
+
+model Sale {
+  id             String   @id @default(cuid())
+  receiptNumber  String   @unique
+  idempotencyKey String?  @unique
+  customerId     String?
+  customerName   String   @default("Walk-in Customer")
+  userId         String
+  subtotal       Int      // pesewas
+  discount       Int      @default(0) // pesewas
+  tax            Int      @default(0) // pesewas
+  total          Int      // pesewas
+  amountPaid     Int      // pesewas
+  change         Int      @default(0) // pesewas
+  paymentMethod  String   @default("Cash")
+  status         String   @default("Completed") // Completed | Partial | Returned
+  prescriptionId String?
+  createdAt      DateTime @default(now())
+
+  customer Customer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  user     User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  items    SaleItem[]
+  payments Payment[]
+  returns  SaleReturn[]
+
+  @@index([createdAt])
+  @@index([customerId])
+}
+
+model SaleItem {
+  id         String @id @default(cuid())
+  saleId     String
+  medicineId String
+  batchId    String
+  quantity   Int
+  unitPrice  Int    // pesewas
+  unitCost   Int    // pesewas
+  subtotal   Int    // pesewas
+
+  sale     Sale          @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  medicine Medicine      @relation(fields: [medicineId], references: [id], onDelete: Restrict)
+  batch    MedicineBatch @relation(fields: [batchId], references: [id], onDelete: Restrict)
+
+  @@index([saleId])
+}
+
+model SaleReturn {
+  id            String   @id @default(cuid())
+  saleId        String
+  receiptNumber String
+  customerName  String
+  totalRefund   Int      // pesewas
+  reason        String
+  restocked     Boolean  @default(true)
+  itemsJson     String   @default("[]")
+  createdAt     DateTime @default(now())
+
+  sale Sale @relation(fields: [saleId], references: [id], onDelete: Cascade)
+}
+
+model Payment {
+  id            String   @id @default(cuid())
+  saleId        String?
+  purchaseId    String?
+  amount        Int      // pesewas
+  paymentMethod String
+  reference     String   @default("")
+  status        String   @default("Paid") // Paid | Outstanding
+  createdAt     DateTime @default(now())
+
+  sale     Sale?     @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  purchase Purchase? @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+
+  @@index([saleId])
+  @@index([purchaseId])
+}
+
+model Purchase {
+  id             String   @id @default(cuid())
+  supplierId     String
+  invoiceNumber  String   @unique
+  totalCost      Int      // pesewas
+  paidAmount     Int      @default(0) // pesewas
+  paymentStatus  String   @default("Pending") // Paid | Partial | Pending
+  deliveryStatus String   @default("Ordered") // Ordered | Partial | Received
+  createdAt      DateTime @default(now())
+
+  supplier Supplier       @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  items    PurchaseItem[]
+  payments Payment[]
+
+  @@index([supplierId])
+}
+
+model PurchaseItem {
+  id          String    @id @default(cuid())
+  purchaseId  String
+  medicineId  String
+  batchNumber String    @default("")
+  expiryDate  DateTime?
+  quantity    Int
+  receivedQty Int       @default(0)
+  costPrice   Int       // pesewas
+
+  purchase Purchase @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  medicine Medicine @relation(fields: [medicineId], references: [id], onDelete: Restrict)
+
+  @@index([purchaseId])
+}
+
+model Expense {
+  id            String   @id @default(cuid())
+  title         String
+  category      String
+  amount        Int      // pesewas
+  description   String   @default("")
+  paymentMethod String   @default("Cash")
+  status        String   @default("Paid") // Paid | Outstanding
+  createdAt     DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+model StockMovement {
+  id               String   @id @default(cuid())
+  medicineId       String
+  batchId          String?
+  movementType     String   // PURCHASE | SALE | ADJUSTMENT | RETURN | DISPENSE
+  quantity         Int      // signed delta
+  previousQuantity Int
+  newQuantity      Int
+  reference        String   @default("")
+  reason           String   @default("")
+  userId           String?
+  createdAt        DateTime @default(now())
+
+  medicine Medicine       @relation(fields: [medicineId], references: [id], onDelete: Cascade)
+  batch    MedicineBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  user     User?          @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([medicineId, createdAt])
+}
+
+model Prescription {
+  id                 String   @id @default(cuid())
+  customerId         String?
+  customerName       String
+  userId             String?
+  prescriptionNumber String   @unique
+  prescriberName     String
+  clinicName         String   @default("")
+  diagnosis          String   @default("")
+  notes              String   @default("")
+  status             String   @default("Pending") // Pending | Partially Dispensed | Dispensed
+  createdAt          DateTime @default(now())
+
+  customer Customer?          @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  user     User?              @relation(fields: [userId], references: [id], onDelete: SetNull)
+  items    PrescriptionItem[]
+
+  @@index([customerId])
+}
+
+model PrescriptionItem {
+  id             String  @id @default(cuid())
+  prescriptionId String
+  medicineId     String
+  dosage         String
+  duration       String  @default("5 days")
+  quantity       Int     @default(1)
+  dispensed      Boolean @default(false)
+
+  prescription Prescription @relation(fields: [prescriptionId], references: [id], onDelete: Cascade)
+  medicine     Medicine     @relation(fields: [medicineId], references: [id], onDelete: Restrict)
+
+  @@index([prescriptionId])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  actorName String   @default("System")
+  action    String
+  entity    String
+  entityId  String   @default("")
+  details   String   @default("")
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+}
+
+model PharmacySettings {
+  id                        String   @id @default("default")
+  pharmacyName              String   @default("PharmaCare Pharmacy")
+  branchName                String   @default("Main Branch")
+  licenseNumber             String   @default("PCG-ACC-08421")
+  address                   String   @default("Plot 14, Boundary Road, East Legon, Accra")
+  phone                     String   @default("+233 30 254 8810")
+  email                     String   @default("hello@pharmacare.gh")
+  currency                  String   @default("GH₵")
+  taxRate                   Float    @default(0)
+  receiptHeader             String   @default("PharmaCare Pharmacy — Caring for Every Prescription")
+  receiptFooter             String   @default("Thank you for choosing PharmaCare. Medicines once dispensed cannot be returned unless sealed.")
+  showPharmacistOnReceipt   Boolean  @default(true)
+  expiryAlertDays           Int      @default(45)
+  autoBackupEnabled         Boolean  @default(true)
+  autoBackupIntervalMinutes Int      @default(60)
+  backupDirectory           String   @default("")
+  ownerEmail                String   @default("")
+  ownerPhone                String   @default("")
+  allowPartialPayments      Boolean  @default(true)
+  notifyLowStock            Boolean  @default(true)
+  notifyExpiry              Boolean  @default(true)
+  sessionTimeoutMinutes     Int      @default(30)
+  createdAt                 DateTime @default(now())
+  updatedAt                 DateTime @updatedAt
+}
+
+model MasterOption {
+  id          String  @id @default(cuid())
+  kind        String  // dosageForm | unit | paymentMethod
+  name        String
+  description String  @default("")
+  active      Boolean @default(true)
+
+  @@unique([kind, name])
+}
+
+model NotificationState {
+  id              String   @id @default(cuid())
+  userId          String
+  notificationKey String
+  read            Boolean  @default(false)
+  dismissed       Boolean  @default(false)
+  updatedAt       DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, notificationKey])
+  @@index([userId])
+}

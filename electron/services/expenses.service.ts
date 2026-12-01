@@ -1,0 +1,737 @@
+import { z } from "zod";
+import { getPrisma } from "../database/prisma";
+import { AuthenticationService } from "./auth.service";
+import { fromPesewas, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
+
+const CreateEntrySchema = z.object({
+  type: z.enum(["income", "expense"]).optional().default("expense"),
+  title: z.string().trim().min(1),
+  category: z.string().trim().min(1),
+  amount: z.number().positive("Amount must be greater than zero"),
+  description: z.string().optional().default(""),
+  paymentMethod: z.string().optional().default("Cash"),
+  status: z.enum(["Paid", "Outstanding"]).default("Paid"),
+});
+
+const AccountingOverviewQuerySchema = z.object({
+  search: z.string().optional().default(""),
+  type: z.enum(["all", "income", "expense"]).optional().default("all"),
+  status: z.enum(["all", "Paid", "Outstanding"]).optional().default("all"),
+  category: z.string().optional().default("All"),
+  paymentMethod: z.string().optional().default("All"),
+  dateFrom: z.string().optional().default(""),
+  dateTo: z.string().optional().default(""),
+});
+
+function isInDateRange(isoDate: string, dateFrom: string, dateTo: string): boolean {
+  if (dateFrom && isoDate < dateFrom) return false;
+  if (dateTo && isoDate > dateTo) return false;
+  return true;
+}
+
+function buildCreatedAtRange(dateFrom: string, dateTo: string) {
+  if (!dateFrom && !dateTo) return undefined;
+  const createdAt: { gte?: Date; lte?: Date } = {};
+  if (dateFrom) createdAt.gte = new Date(`${dateFrom}T00:00:00.000Z`);
+  if (dateTo) createdAt.lte = new Date(`${dateTo}T23:59:59.999Z`);
+  return { createdAt };
+}
+
+const SettleEntryOptionsSchema = z.object({
+  paymentMethod: z.string().trim().min(1).optional(),
+  amount: z.number().positive("Payment amount must be greater than zero").optional(),
+  reference: z.string().trim().max(200).optional(),
+});
+
+export type SettleEntryOptions = z.infer<typeof SettleEntryOptionsSchema>;
+
+function isSessionUserArg(val: unknown): val is SessionUser {
+  return (
+    typeof val === "object" &&
+    val !== null &&
+    "id" in val &&
+    "role" in val &&
+    typeof (val as SessionUser).id === "string" &&
+    typeof (val as SessionUser).role === "string"
+  );
+}
+
+function resolveSettlePesewas(balancePesewas: number, requestedAmount: number | undefined, label: string): number {
+  if (balancePesewas <= 0) {
+    throw new ServiceError("ALREADY_SETTLED", `This ${label} has already been fully settled.`);
+  }
+  const settlePesewas = requestedAmount !== undefined ? toPesewas(requestedAmount) : balancePesewas;
+  if (settlePesewas <= 0 || settlePesewas > balancePesewas) {
+    throw new ServiceError(
+      "INVALID_PAYMENT_AMOUNT",
+      `Payment amount (${fromPesewas(settlePesewas)}) must be between 0.01 and ${fromPesewas(balancePesewas)}.`
+    );
+  }
+  return settlePesewas;
+}
+
+type LedgerRow = {
+  id: string;
+  rawId: string;
+  date: string;
+  createdAtMs: number;
+  type: "income" | "expense";
+  category: string;
+  description: string;
+  amount: number;
+  paymentMethod: string;
+  referenceId?: string;
+  status: "Paid" | "Outstanding";
+};
+
+function parseManualPaymentReference(ref: string): { category: string; description: string } {
+  const match = /^\[([^\]]+)\]\s*(.*)$/.exec(ref.trim());
+  if (match) {
+    return {
+      category: match[1].trim() || "Other Income",
+      description: match[2].trim() || match[1].trim(),
+    };
+  }
+  return {
+    category: "Other Income",
+    description: ref.trim() || "Manual Income",
+  };
+}
+
+export class ExpenseService {
+  private static async buildLedgerEntries(prisma: Awaited<ReturnType<typeof getPrisma>>) {
+    const [payments, expenses, unpaidPurchases, unpaidSales] = await Promise.all([
+      prisma.payment.findMany({
+        include: {
+          sale: { select: { receiptNumber: true, customerName: true } },
+          purchase: { select: { invoiceNumber: true, supplier: { select: { name: true } } } },
+        },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.expense.findMany({ orderBy: { createdAt: "desc" } }),
+      prisma.purchase.findMany({
+        where: { paymentStatus: { not: "Paid" } },
+        include: { supplier: { select: { name: true } } },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.sale.findMany({
+        where: { status: "Partial" },
+        orderBy: { createdAt: "desc" },
+      }),
+    ]);
+
+    const entries: LedgerRow[] = [];
+
+    for (const p of payments) {
+      if (p.amount <= 0) continue;
+      if (p.saleId) {
+        entries.push({
+          id: `pay:${p.id}`,
+          rawId: p.id,
+          date: p.createdAt.toISOString().slice(0, 10),
+          createdAtMs: p.createdAt.getTime(),
+          type: "income",
+          category: "POS Sales",
+          description: p.sale
+            ? `${p.sale.receiptNumber} — ${p.sale.customerName}`
+            : p.reference || "Sale Payment",
+          amount: fromPesewas(p.amount),
+          paymentMethod: p.paymentMethod,
+          referenceId: p.saleId,
+          status: p.status as "Paid" | "Outstanding",
+        });
+      } else if (p.purchaseId) {
+        entries.push({
+          id: `pay:${p.id}`,
+          rawId: p.id,
+          date: p.createdAt.toISOString().slice(0, 10),
+          createdAtMs: p.createdAt.getTime(),
+          type: "expense",
+          category: "Stock Purchases",
+          description: p.purchase
+            ? `${p.purchase.invoiceNumber} — ${p.purchase.supplier.name}`
+            : p.reference || "Supplier Payment",
+          amount: fromPesewas(p.amount),
+          paymentMethod: p.paymentMethod,
+          referenceId: p.purchaseId,
+          status: p.status as "Paid" | "Outstanding",
+        });
+      } else {
+        const parsed = parseManualPaymentReference(p.reference);
+        entries.push({
+          id: `pay:${p.id}`,
+          rawId: p.id,
+          date: p.createdAt.toISOString().slice(0, 10),
+          createdAtMs: p.createdAt.getTime(),
+          type: "income",
+          category: parsed.category,
+          description: parsed.description,
+          amount: fromPesewas(p.amount),
+          paymentMethod: p.paymentMethod,
+          status: p.status as "Paid" | "Outstanding",
+        });
+      }
+    }
+
+    for (const e of expenses) {
+      entries.push({
+        id: `exp:${e.id}`,
+        rawId: e.id,
+        date: e.createdAt.toISOString().slice(0, 10),
+        createdAtMs: e.createdAt.getTime(),
+        type: "expense",
+        category: e.category,
+        description: `${e.title}${e.description ? ` — ${e.description}` : ""}`,
+        amount: fromPesewas(e.amount),
+        paymentMethod: e.paymentMethod,
+        status: e.status as "Paid" | "Outstanding",
+      });
+    }
+
+    for (const po of unpaidPurchases) {
+      const balancePesewas = Math.max(0, po.totalCost - po.paidAmount);
+      if (balancePesewas <= 0) continue;
+      entries.push({
+        id: `bal:${po.id}`,
+        rawId: po.id,
+        date: po.createdAt.toISOString().slice(0, 10),
+        createdAtMs: po.createdAt.getTime(),
+        type: "expense",
+        category: "Supplier Payable",
+        description: `${po.invoiceNumber} balance — ${po.supplier.name}`,
+        amount: fromPesewas(balancePesewas),
+        paymentMethod: "Payable",
+        referenceId: po.id,
+        status: "Outstanding",
+      });
+    }
+
+    for (const s of unpaidSales) {
+      const balancePesewas = Math.max(0, s.total - s.amountPaid);
+      if (balancePesewas <= 0) continue;
+      entries.push({
+        id: `rec:${s.id}`,
+        rawId: s.id,
+        date: s.createdAt.toISOString().slice(0, 10),
+        createdAtMs: s.createdAt.getTime(),
+        type: "income",
+        category: "Customer Receivable",
+        description: `${s.receiptNumber} balance — ${s.customerName}`,
+        amount: fromPesewas(balancePesewas),
+        paymentMethod: "Receivable",
+        referenceId: s.id,
+        status: "Outstanding",
+      });
+    }
+
+    entries.sort((a, b) => b.createdAtMs - a.createdAtMs);
+    return entries;
+  }
+
+  static async getAccountingLedger(userOverride?: SessionUser) {
+    requireSession(userOverride ?? AuthenticationService.getSession());
+    const prisma = await getPrisma();
+    const entries = await this.buildLedgerEntries(prisma);
+    return entries.map(({ createdAtMs: _ignored, ...rest }) => rest);
+  }
+
+  static async getAccountingOverview(rawQuery: unknown = {}, userOverride?: SessionUser) {
+    requireSession(userOverride ?? AuthenticationService.getSession());
+    const q = AccountingOverviewQuerySchema.parse(rawQuery ?? {});
+    const prisma = await getPrisma();
+    const dateWhere = buildCreatedAtRange(q.dateFrom, q.dateTo);
+
+    const [allEntries, paymentOptions, settings, periodSales, periodReturns, periodPurchases] = await Promise.all([
+      this.buildLedgerEntries(prisma),
+      prisma.masterOption.findMany({
+        where: { kind: "paymentMethod", active: true },
+        orderBy: { name: "asc" },
+      }),
+      prisma.pharmacySettings.findUnique({ where: { id: "default" } }),
+      prisma.sale.findMany({
+        where: dateWhere,
+        include: { items: true },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.saleReturn.findMany({
+        where: dateWhere,
+        include: { sale: { include: { items: true } } },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.purchase.findMany({
+        where: dateWhere,
+        select: { id: true, totalCost: true, paidAmount: true },
+      }),
+    ]);
+
+    const cleanEntries = allEntries.map(({ createdAtMs: _ignored, ...rest }) => rest);
+    const periodEntries = cleanEntries.filter((e) => isInDateRange(e.date, q.dateFrom, q.dateTo));
+    const term = q.search.trim().toLowerCase();
+
+    const filteredEntries = periodEntries.filter((e) => {
+      const typeOk = q.type === "all" || e.type === q.type;
+      const statusOk = q.status === "all" || e.status === q.status;
+      const catOk = q.category === "All" || e.category === q.category;
+      const methodOk = q.paymentMethod === "All" || e.paymentMethod === q.paymentMethod;
+      const termOk =
+        !term ||
+        e.category.toLowerCase().includes(term) ||
+        e.description.toLowerCase().includes(term) ||
+        e.paymentMethod.toLowerCase().includes(term) ||
+        e.date.includes(term);
+      return typeOk && statusOk && catOk && methodOk && termOk;
+    });
+
+    const categories = Array.from(
+      new Set(
+        periodEntries
+          .filter((e) => q.type === "all" || e.type === q.type)
+          .map((e) => e.category)
+      )
+    ).sort();
+
+    const incomeEntries = periodEntries.filter((e) => e.type === "income");
+    const expenseEntries = periodEntries.filter((e) => e.type === "expense");
+    const outstandingEntries = periodEntries.filter((e) => e.status === "Outstanding");
+
+    const totalIncome = Number(incomeEntries.reduce((s, e) => s + e.amount, 0).toFixed(2));
+    const totalExpenses = Number(expenseEntries.reduce((s, e) => s + e.amount, 0).toFixed(2));
+    const netProfit = Number((totalIncome - totalExpenses).toFixed(2));
+    const outstandingTotal = Number(outstandingEntries.reduce((s, e) => s + e.amount, 0).toFixed(2));
+
+    const paidIncome = Number(
+      incomeEntries.filter((e) => e.status === "Paid").reduce((s, e) => s + e.amount, 0).toFixed(2)
+    );
+    const paidExpenses = Number(
+      expenseEntries.filter((e) => e.status === "Paid").reduce((s, e) => s + e.amount, 0).toFixed(2)
+    );
+    const payableOutstanding = Number(
+      outstandingEntries.filter((e) => e.id.startsWith("bal:")).reduce((s, e) => s + e.amount, 0).toFixed(2)
+    );
+    const receivableOutstanding = Number(
+      outstandingEntries.filter((e) => e.id.startsWith("rec:")).reduce((s, e) => s + e.amount, 0).toFixed(2)
+    );
+    const settledCount = periodEntries.filter((e) => e.status === "Paid").length;
+
+    const basePaymentMethods = Array.from(
+      new Set([
+        ...(paymentOptions.length > 0
+          ? paymentOptions.map((m) => m.name)
+          : ["Cash", "Mobile Money", "Card", "Bank Transfer"]),
+        ...cleanEntries
+          .map((e) => e.paymentMethod)
+          .filter((m) => m !== "Payable" && m !== "Receivable"),
+      ])
+    ).sort();
+
+    const filterPaymentMethods = Array.from(
+      new Set([
+        ...basePaymentMethods,
+        ...(q.type !== "income" && periodEntries.some((e) => e.paymentMethod === "Payable") ? ["Payable"] : []),
+        ...(q.type !== "expense" && periodEntries.some((e) => e.paymentMethod === "Receivable")
+          ? ["Receivable"]
+          : []),
+      ])
+    ).sort();
+
+    const paymentBreakdown = basePaymentMethods.map((method) => {
+      const methodRows = periodEntries.filter((e) => e.paymentMethod === method);
+      const collectedInflow = Number(
+        methodRows
+          .filter((e) => e.type === "income" && e.status === "Paid")
+          .reduce((s, e) => s + e.amount, 0)
+          .toFixed(2)
+      );
+      const settledOutflow = Number(
+        methodRows
+          .filter((e) => e.type === "expense" && e.status === "Paid")
+          .reduce((s, e) => s + e.amount, 0)
+          .toFixed(2)
+      );
+      const outstandingAmount = Number(
+        methodRows
+          .filter((e) => e.status === "Outstanding")
+          .reduce((s, e) => s + e.amount, 0)
+          .toFixed(2)
+      );
+      return {
+        method,
+        collectedInflow,
+        settledOutflow,
+        outstandingAmount,
+        netSettled: Number((collectedInflow - settledOutflow).toFixed(2)),
+        transactionCount: methodRows.length,
+      };
+    });
+
+    // Accrual Profit & Loss Statement metrics from SQLite
+    const grossSalesPesewas = periodSales.reduce((s, x) => s + x.subtotal, 0);
+    const salesDiscountsPesewas = periodSales.reduce((s, x) => s + x.discount, 0);
+    const taxCollectedPesewas = periodSales.reduce((s, x) => s + x.tax, 0);
+    const salesReturnsPesewas = periodReturns.reduce((s, r) => s + r.totalRefund, 0);
+
+    const rawCogsPesewas = periodSales.reduce(
+      (s, sale) => s + sale.items.reduce((is, it) => is + it.quantity * it.unitCost, 0),
+      0
+    );
+    let restockedCostPesewas = 0;
+    for (const ret of periodReturns) {
+      if (!ret.restocked) continue;
+      const medTotals = new Map<string, { cost: number; qty: number }>();
+      for (const si of ret.sale.items) {
+        const curr = medTotals.get(si.medicineId) ?? { cost: 0, qty: 0 };
+        curr.cost += si.quantity * si.unitCost;
+        curr.qty += si.quantity;
+        medTotals.set(si.medicineId, curr);
+      }
+      try {
+        const retItems = JSON.parse(ret.itemsJson) as Array<{ medicineId: string; quantity: number }>;
+        for (const ri of retItems) {
+          const info = medTotals.get(ri.medicineId);
+          if (info && info.qty > 0 && ri.quantity > 0) {
+            restockedCostPesewas += Math.round((info.cost / info.qty) * ri.quantity);
+          }
+        }
+      } catch {
+        // Ignore malformed legacy JSON
+      }
+    }
+    const netCogsPesewas = Math.max(0, rawCogsPesewas - restockedCostPesewas);
+
+    const grossSales = fromPesewas(grossSalesPesewas);
+    const salesDiscounts = fromPesewas(salesDiscountsPesewas);
+    const taxCollected = fromPesewas(taxCollectedPesewas);
+    const salesReturns = fromPesewas(salesReturnsPesewas);
+    const grossCogs = fromPesewas(rawCogsPesewas);
+    const restockedCogsCredit = fromPesewas(restockedCostPesewas);
+    const cogs = fromPesewas(netCogsPesewas);
+
+    const otherIncomeEntries = periodEntries.filter(
+      (e) => e.type === "income" && e.id.startsWith("pay:") && e.category !== "POS Sales"
+    );
+    const otherIncome = Number(otherIncomeEntries.reduce((s, e) => s + e.amount, 0).toFixed(2));
+    const netSalesRevenue = Number((grossSales - salesDiscounts - salesReturns).toFixed(2));
+    const totalOperatingRevenue = Number((netSalesRevenue + otherIncome).toFixed(2));
+    const grossProfit = Number((totalOperatingRevenue - cogs).toFixed(2));
+    const grossMarginPct =
+      totalOperatingRevenue > 0 ? Number(((grossProfit / totalOperatingRevenue) * 100).toFixed(1)) : 0;
+
+    const opExMap = new Map<string, { amount: number; count: number }>();
+    for (const e of periodEntries) {
+      if (e.id.startsWith("exp:") && e.category !== "Sales Refunds") {
+        const curr = opExMap.get(e.category) ?? { amount: 0, count: 0 };
+        curr.amount = Number((curr.amount + e.amount).toFixed(2));
+        curr.count += 1;
+        opExMap.set(e.category, curr);
+      }
+    }
+    const totalOperatingExpenses = Number(
+      Array.from(opExMap.values())
+        .reduce((s, v) => s + v.amount, 0)
+        .toFixed(2)
+    );
+    const expenseBreakdown = Array.from(opExMap.entries())
+      .map(([category, info]) => ({
+        category,
+        amount: info.amount,
+        count: info.count,
+        sharePct: totalOperatingExpenses > 0 ? Number(((info.amount / totalOperatingExpenses) * 100).toFixed(1)) : 0,
+      }))
+      .sort((a, b) => b.amount - a.amount);
+
+    const otherIncomeMap = new Map<string, { amount: number; count: number }>();
+    for (const e of otherIncomeEntries) {
+      const curr = otherIncomeMap.get(e.category) ?? { amount: 0, count: 0 };
+      curr.amount = Number((curr.amount + e.amount).toFixed(2));
+      curr.count += 1;
+      otherIncomeMap.set(e.category, curr);
+    }
+    const otherIncomeBreakdown = Array.from(otherIncomeMap.entries())
+      .map(([category, info]) => ({
+        category,
+        amount: info.amount,
+        count: info.count,
+      }))
+      .sort((a, b) => b.amount - a.amount);
+
+    const netOperatingProfit = Number((grossProfit - totalOperatingExpenses).toFixed(2));
+    const netMarginPct =
+      totalOperatingRevenue > 0 ? Number(((netOperatingProfit / totalOperatingRevenue) * 100).toFixed(1)) : 0;
+    const stockPurchasesTotal = fromPesewas(periodPurchases.reduce((s, p) => s + p.totalCost, 0));
+
+    return {
+      entries: filteredEntries,
+      allCount: periodEntries.length,
+      categories,
+      paymentMethods: basePaymentMethods,
+      filterPaymentMethods,
+      paymentBreakdown,
+      summary: {
+        totalIncome,
+        incomeCount: incomeEntries.length,
+        totalExpenses,
+        expenseCount: expenseEntries.length,
+        netProfit,
+        outstandingTotal,
+        outstandingCount: outstandingEntries.length,
+        payableOutstanding,
+        receivableOutstanding,
+        settledCount,
+        paidIncome,
+        paidExpenses,
+      },
+      profitLoss: {
+        dateFrom: q.dateFrom,
+        dateTo: q.dateTo,
+        salesCount: periodSales.length,
+        returnsCount: periodReturns.length,
+        grossSales,
+        salesDiscounts,
+        salesReturns,
+        taxCollected,
+        netSalesRevenue,
+        otherIncome,
+        totalOperatingRevenue,
+        grossCogs,
+        restockedCogsCredit,
+        cogs,
+        grossProfit,
+        grossMarginPct,
+        totalOperatingExpenses,
+        netOperatingProfit,
+        netMarginPct,
+        stockPurchasesTotal,
+        expenseBreakdown,
+        otherIncomeBreakdown,
+      },
+      pharmacyName: settings?.pharmacyName ?? "PharmaCare",
+      branchName: settings?.branchName ?? "Main Branch",
+      currency: settings?.currency ?? "GH₵",
+    };
+  }
+
+  static async create(rawInput: unknown, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const input = CreateEntrySchema.parse(rawInput);
+    const prisma = await getPrisma();
+
+    if (input.type === "income") {
+      const refText = input.description.trim()
+        ? `[${input.category}] ${input.description.trim()}`
+        : `[${input.category}] ${input.title}`;
+      const created = await prisma.$transaction(async (tx) => {
+        const pay = await tx.payment.create({
+          data: {
+            amount: toPesewas(input.amount),
+            paymentMethod: input.paymentMethod,
+            reference: refText,
+            status: input.status,
+          },
+        });
+        await recordAudit(tx, {
+          userId: actor.id,
+          actorName: actor.fullName,
+          action: "CREATE_INCOME",
+          entity: "Payment",
+          entityId: pay.id,
+          details: `${refText} (${input.amount})`,
+        });
+        return pay;
+      });
+      return created;
+    }
+
+    const created = await prisma.$transaction(async (tx) => {
+      const exp = await tx.expense.create({
+        data: {
+          title: input.title,
+          category: input.category,
+          amount: toPesewas(input.amount),
+          description: input.description,
+          paymentMethod: input.paymentMethod,
+          status: input.status,
+        },
+      });
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "CREATE_EXPENSE",
+        entity: "Expense",
+        entityId: exp.id,
+        details: `${exp.title} (${input.amount})`,
+      });
+      return exp;
+    });
+    return created;
+  }
+
+  static async settleEntry(
+    compositeId: string,
+    rawOptionsOrUser?: SettleEntryOptions | SessionUser,
+    userOverride?: SessionUser
+  ) {
+    const resolvedUser = isSessionUserArg(rawOptionsOrUser) ? rawOptionsOrUser : userOverride;
+    const rawOptions = isSessionUserArg(rawOptionsOrUser) ? undefined : rawOptionsOrUser;
+    const actor = requireRole(resolvedUser ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const options = SettleEntryOptionsSchema.parse(rawOptions ?? {});
+    const prisma = await getPrisma();
+
+    const result = await prisma.$transaction(async (tx) => {
+      let settledPesewas = 0;
+      let remainingPesewas = 0;
+      let finalStatus: "Paid" | "Partial" = "Paid";
+      let methodUsed = options.paymentMethod ?? "";
+
+      if (compositeId.startsWith("pay:")) {
+        const id = compositeId.slice(4);
+        const existing = await tx.payment.findUnique({ where: { id } });
+        if (!existing) throw new ServiceError("NOT_FOUND", "Payment entry not found.");
+        settledPesewas = existing.amount;
+        methodUsed = options.paymentMethod || existing.paymentMethod;
+        await tx.payment.update({
+          where: { id },
+          data: {
+            status: "Paid",
+            paymentMethod: methodUsed,
+            ...(options.reference ? { reference: options.reference } : {}),
+          },
+        });
+      } else if (compositeId.startsWith("exp:")) {
+        const id = compositeId.slice(4);
+        const existing = await tx.expense.findUnique({ where: { id } });
+        if (!existing) throw new ServiceError("NOT_FOUND", "Expense entry not found.");
+        settledPesewas = existing.amount;
+        methodUsed = options.paymentMethod || existing.paymentMethod;
+        await tx.expense.update({
+          where: { id },
+          data: {
+            status: "Paid",
+            paymentMethod: methodUsed,
+          },
+        });
+      } else if (compositeId.startsWith("bal:")) {
+        const purchaseId = compositeId.slice(4);
+        const po = await tx.purchase.findUnique({ where: { id: purchaseId } });
+        if (!po) throw new ServiceError("NOT_FOUND", "Purchase balance not found.");
+        const balancePesewas = Math.max(0, po.totalCost - po.paidAmount);
+        settledPesewas = resolveSettlePesewas(balancePesewas, options.amount, "supplier payable");
+        const newPaidAmount = po.paidAmount + settledPesewas;
+        remainingPesewas = Math.max(0, po.totalCost - newPaidAmount);
+        finalStatus = remainingPesewas === 0 ? "Paid" : "Partial";
+        methodUsed = options.paymentMethod || "Bank Transfer";
+
+        await tx.payment.create({
+          data: {
+            purchaseId: po.id,
+            amount: settledPesewas,
+            paymentMethod: methodUsed,
+            reference:
+              options.reference ||
+              `${po.invoiceNumber} ${finalStatus === "Paid" ? "Settlement" : "Partial Payment"}`,
+            status: "Paid",
+          },
+        });
+        if (finalStatus === "Paid") {
+          await tx.payment.updateMany({
+            where: { purchaseId: po.id, status: "Outstanding" },
+            data: { status: "Paid" },
+          });
+        }
+        await tx.purchase.update({
+          where: { id: po.id },
+          data: { paidAmount: newPaidAmount, paymentStatus: finalStatus },
+        });
+      } else if (compositeId.startsWith("rec:")) {
+        const saleId = compositeId.slice(4);
+        const sale = await tx.sale.findUnique({ where: { id: saleId } });
+        if (!sale) throw new ServiceError("NOT_FOUND", "Customer receivable not found.");
+        const balancePesewas = Math.max(0, sale.total - sale.amountPaid);
+        settledPesewas = resolveSettlePesewas(balancePesewas, options.amount, "customer receivable");
+        const newAmountPaid = sale.amountPaid + settledPesewas;
+        remainingPesewas = Math.max(0, sale.total - newAmountPaid);
+        finalStatus = remainingPesewas === 0 ? "Paid" : "Partial";
+        methodUsed = options.paymentMethod || sale.paymentMethod || "Cash";
+
+        await tx.payment.create({
+          data: {
+            saleId: sale.id,
+            amount: settledPesewas,
+            paymentMethod: methodUsed,
+            reference:
+              options.reference ||
+              `${sale.receiptNumber} ${finalStatus === "Paid" ? "Settlement" : "Partial Payment"}`,
+            status: "Paid",
+          },
+        });
+        if (finalStatus === "Paid") {
+          await tx.payment.updateMany({
+            where: { saleId: sale.id, status: "Outstanding" },
+            data: { status: "Paid" },
+          });
+        }
+        await tx.sale.update({
+          where: { id: sale.id },
+          data: {
+            amountPaid: newAmountPaid,
+            status: remainingPesewas === 0 ? "Completed" : "Partial",
+          },
+        });
+      } else {
+        throw new ServiceError("NOT_FOUND", "Accounting entry not found.");
+      }
+
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "SETTLE_PAYMENT",
+        entity: "Accounting",
+        entityId: compositeId,
+        details: `Settled ${fromPesewas(settledPesewas)} via ${methodUsed || "default"} on ${compositeId} (${finalStatus})`,
+      });
+
+      return {
+        ok: true as const,
+        settledAmount: fromPesewas(settledPesewas),
+        remainingBalance: fromPesewas(remainingPesewas),
+        status: finalStatus,
+      };
+    });
+
+    return result;
+  }
+
+  static async deleteExpense(compositeId: string, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN"]);
+    if (!compositeId.startsWith("exp:")) {
+      throw new ServiceError(
+        "IMMUTABLE_ENTRY",
+        "Only manual operating expense entries can be deleted; sale/purchase ledger records are immutable."
+      );
+    }
+
+    const id = compositeId.slice(4);
+    const prisma = await getPrisma();
+    const existing = await prisma.expense.findUnique({ where: { id } });
+    if (!existing) throw new ServiceError("NOT_FOUND", "Expense entry not found.");
+    if (existing.category === "Sales Refunds") {
+      throw new ServiceError(
+        "IMMUTABLE_ENTRY",
+        "Sales refund ledger records are linked to processed returns and cannot be deleted."
+      );
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.expense.delete({ where: { id } });
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "DELETE_EXPENSE",
+        entity: "Expense",
+        entityId: id,
+        details: `Deleted expense ${existing.title} (${fromPesewas(existing.amount)})`,
+      });
+    });
+
+    return { ok: true as const, id: compositeId };
+  }
+}

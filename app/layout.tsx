@@ -1,33 +1,29 @@
 import type { Metadata } from "next";
-import { Inter, Geist_Mono } from "next/font/google";
+import "@fontsource/inter/300.css";
+import "@fontsource/inter/400.css";
+import "@fontsource/inter/500.css";
+import "@fontsource/inter/600.css";
+import "@fontsource/inter/700.css";
+import "@fontsource/inter/800.css";
+import "@fontsource/geist-mono/400.css";
+import "@fontsource/geist-mono/500.css";
+import "@fontsource/geist-mono/600.css";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme-provider";
-const inter = Inter({
-  variable: "--font-sans",
-  subsets: ["latin"],
-  weight: ["300", "400", "500", "600", "700", "800", "900"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
+import { PharmaProvider } from "@/components/pharma/pharma-provider";
 
 export const metadata: Metadata = {
-  title: "MyBaaS – Backend as a Service for Modern Developers",
-  description: "Database, authentication, file storage, real-time, and more. All in one platform, powered by Django.",
+  title: "PharmaCare – Pharmacy Management System",
+  description:
+    "100% Offline single-branch pharmacy POS, inventory, batch expiry tracking, prescriptions, accounting, and reports.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html
-      lang="en"
-      className={`${inter.variable} ${geistMono.variable} h-full antialiased`}
-      suppressHydrationWarning
-    >
+    <html lang="en" className="h-full antialiased" suppressHydrationWarning>
       <body className="min-h-full flex flex-col bg-white dark:bg-[#0b1120] transition-colors duration-300">
         <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
-          {children}
+          <PharmaProvider>{children}</PharmaProvider>
         </ThemeProvider>
       </body>
     </html>

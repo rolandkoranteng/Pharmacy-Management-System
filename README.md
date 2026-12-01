@@ -1,36 +1,131 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# PharmaCare — Offline Pharmacy Management System
+
+100% offline single-branch pharmacy POS, inventory, batch & expiry tracking, prescriptions, accounting, and reporting system built with **Next.js 16**, **React 19**, **Electron**, **Prisma**, and **SQLite**.
+
+---
+
+## Features
+
+- **Counter POS & Sales (`/dashboard/sales/pos`, `/dashboard/sales`, `/dashboard/sales/returns`)**
+  - Fast point-of-sale checkout with batch-aware stock deduction, discounts, tax calculation, cash/mobile money/card/insurance/bank transfer settlements, partial payments, printable receipts, and stock-restocking sales returns.
+- **Inventory & Batch Expiry Control (`/dashboard/inventory/*`)**
+  - Batch-level stock tracking (`MedicineBatch`), low-stock watch (`<= reorderLevel`), expired and expiring-soon alerts configurable via lead days, expired batch write-offs, stock adjustments, and complete movement audit trails (`StockMovement`).
+- **Medicines & Master Data (`/dashboard/medicines/*`, `/dashboard/master-data/*`)**
+  - Full medicine catalog with SKU/barcode/prescription flags plus CRUD management for Therapeutic Categories, Dosage Forms, Pack Units, and Payment Methods.
+- **Purchases, Suppliers & Customers (`/dashboard/purchases/*`, `/dashboard/suppliers/*`, `/dashboard/customers/*`)**
+  - Purchase orders, batch receiving into inventory, supplier payable balances, customer profiles (including allergy notes), and purchase histories.
+- **Prescriptions (`/dashboard/prescriptions/*`)**
+  - Prescription recording, clinical details, and dispensing workflow linked directly to POS sales.
+- **Accounting & Financial Reports (`/dashboard/accounting/*`, `/dashboard/reports/*`)**
+  - Income & expense ledger, receivable/payable payment settlement, Profit & Loss statement, and dedicated Sales, Inventory, Purchases, Expiry, Customer, and Financial reports.
+- **Security, Audit Logs, Notifications & Settings (`/dashboard/notifications`, `/dashboard/activity-logs`, `/dashboard/settings`)**
+  - First-run Admin onboarding (`/auth/login`), Argon2id password hashing, offline recovery keys and password reset (`/auth/forgot-password`, `/auth/reset-password`), persistent database sessions, RBAC (`ADMIN`, `PHARMACIST`, `CASHIER`), user activation/deactivation, sidebar Stock & Expiry Watch banner, SQLite database backup/restore, and auto-backup configuration.
+
+---
+
+## Tech Stack
+
+- **Frontend:** Next.js 16.4 (App Router, Turbopack), React 19, TypeScript, Tailwind CSS v4, shadcn/ui, Lucide Icons, Recharts, `next-themes`
+- **Desktop Runtime:** Electron 45 + `electron-builder` (Windows NSIS installer / standalone `.next` bundle)
+- **Backend & Database:** Shared TypeScript services (`electron/services/*.ts`), Next.js Route Handlers (`app/api/**`), Electron IPC (`electron/preload.ts`), Prisma ORM + SQLite
+- **Auth & Validation:** Argon2 (`argon2`), Zod (`zod`)
+- **Testing:** Vitest (`tests/pharmacare.test.ts`)
+
+---
+
+## Architecture Overview
+
+PharmaCare uses a shared SQLite service layer (`electron/services/`) that powers both runtime modes:
+
+1. **Electron Desktop Mode (`window.pharmaAPI`):** Calls IPC handlers (`electron/ipc/*.ts`) exposed securely through `electron/preload.ts`.
+2. **Web / Browser Mode:** Calls Next.js App Router API routes (`app/api/**/*.ts`) using HTTP session authentication (`lib/server-auth.ts`).
+
+On startup, `initializeDatabase()` in `electron/database/initialize.ts` automatically:
+- Applies pending SQL migrations from `prisma/migrations/`.
+- Seeds baseline `PharmacySettings` and starter `Category` and `MasterOption` records if those tables are empty (never overwriting existing user data).
+
+---
 
 ## Getting Started
 
-First, run the development server:
+### Prerequisites
+
+- **Node.js** (v20+ recommended) and **npm**
+- Windows environment if packaging the desktop Windows installer (`pack:win` / `dist:win`)
+
+### Installation
+
+```bash
+cd stackly
+npm install
+```
+
+Make sure `.env` defines your local SQLite `DATABASE_URL` for web development and Vitest (Electron manages its local SQLite file automatically in desktop user data):
+
+```env
+DATABASE_URL="file:./prisma/dev.db"
+```
+
+### Development
+
+Run the Next.js web application:
 
 ```bash
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000) in your browser. On first launch with no users in SQLite, `/auth/login` guides you through creating the initial Admin account and saving its offline recovery key.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Run the full Electron + Next.js desktop app in development:
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```bash
+npm run dev:desktop
+```
 
-## Learn More
+---
 
-To learn more about Next.js, take a look at the following resources:
+## Available Scripts
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+Run inside `stackly/`:
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+| Script | Description |
+| --- | --- |
+| `npm run dev` | Start the Next.js development server on port 3000 |
+| `npm run dev:desktop` | Start Next.js dev server, compile Electron TypeScript, and launch Electron |
+| `npm run build` | Run Next.js production build |
+| `npm run build:next` | Build Next.js and prepare `.next/standalone` bundle |
+| `npm run build:electron` | Compile `electron/` TypeScript sources (`tsconfig.electron.json`) |
+| `npm run build:desktop` | Generate icons, build `.next/standalone`, and compile Electron |
+| `npm run pack:win` | Create unpacked Windows desktop build via `electron-builder` |
+| `npm run dist:win` | Build Windows NSIS installer into `release/` |
+| `npm test` | Run Vitest offline SQLite backend integration suite (`tests/pharmacare.test.ts`) |
+| `npm run lint` | Run ESLint |
+| `npx tsc --noEmit` | Run full TypeScript typecheck |
 
-## Deploy on Vercel
+---
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Project Structure
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```text
+stackly/
+├── app/
+│   ├── api/                 # Next.js REST endpoints backed by SQLite services
+│   ├── auth/                # Login, initial admin setup, password recovery & reset
+│   └── dashboard/           # POS, medicines, inventory, purchases, accounting, reports, settings
+├── components/
+│   ├── pharma/              # Shared PharmaProvider context, UI kit, views, forms
+│   └── ui/                  # shadcn/ui primitives
+├── electron/
+│   ├── database/            # SQLite initialization, migration runner, Prisma client
+│   ├── ipc/                 # Electron IPC handlers
+│   ├── services/            # Core business logic (auth, sales, inventory, reports, settings, backup)
+│   ├── main.ts              # Electron main process
+│   └── preload.ts           # Context-isolated window.pharmaAPI bridge
+├── lib/                     # Client auth helpers, shared types, formatting utilities
+├── prisma/
+│   ├── migrations/          # SQLite SQL migrations
+│   └── schema.prisma        # Database schema
+├── scripts/                 # Standalone Next.js bundling & Electron desktop helpers
+├── tests/                   # Vitest SQLite integration test suite
+└── types/                   # Electron IPC TypeScript declarations (pharma-api.d.ts)
+```

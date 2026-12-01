@@ -1,24 +1,37 @@
 {
-  "name": "stackly",
-  "version": "0.1.0",
+  "name": "pharmacare",
+  "version": "1.0.0",
+  "description": "100% Offline Pharmacy Management System for Windows",
   "private": true,
+  "main": "dist-electron/main.js",
   "scripts": {
     "dev": "next dev",
+    "dev:desktop": "concurrently -k \"npm run dev\" \"wait-on http://127.0.0.1:3000 && npm run build:electron && node scripts/dev-desktop.mjs\"",
     "build": "next build",
+    "build:next": "next build && node scripts/prepare-standalone.mjs",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build:desktop": "node scripts/generate-icon.mjs && npm run build:next && npm run build:electron",
+    "pack:win": "npm run build:desktop && electron-builder --win --dir",
+    "dist:win": "npm run build:desktop && electron-builder --win nsis",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "vitest run"
   },
   "dependencies": {
+    "@fontsource/geist-mono": "^5.3.0",
+    "@fontsource/inter": "^5.3.0",
     "@hookform/resolvers": "^5.9.1",
+    "@prisma/client": "^6.19.3",
     "@tanstack/react-query": "^5.104.1",
     "@tanstack/react-table": "^9.2.8",
+    "argon2": "^0.45.2",
     "axios": "^1.20.0",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.4.0",
     "date-fns": "^4.4.0",
     "lucide-react": "^1.54.0",
     "motion": "^14.0.0",
-    "next": "16.4.0",
+    "next": "16.4.6",
     "next-themes": "^0.4.6",
     "radix-ui": "^1.7.0",
     "react": "19.3.0",
@@ -33,12 +46,75 @@
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "^4",
-    "@types/node": "^20",
+    "@types/node": "^24.19.4",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "concurrently": "^10.0.7",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
     "eslint": "^9",
-    "eslint-config-next": "16.4.0",
+    "eslint-config-next": "16.4.6",
+    "prisma": "^6.19.3",
     "tailwindcss": "^4",
-    "typescript": "^5"
+    "tsx": "^4.23.15",
+    "typescript": "^5",
+    "vitest": "^3.2.7",
+    "wait-on": "^9.5.1"
+  },
+  "build": {
+    "appId": "com.pharmacare.desktop",
+    "productName": "PharmaCare",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist-electron/**/*",
+      "package.json",
+      "!node_modules/next/**/*",
+      "!node_modules/@next/**/*",
+      "!node_modules/@fontsource/**/*",
+      "!node_modules/recharts/**/*",
+      "!node_modules/lucide-react/**/*",
+      "!node_modules/motion/**/*",
+      "!node_modules/shadcn/**/*"
+    ],
+    "asarUnpack": [
+      "node_modules/.prisma/**/*",
+      "node_modules/@prisma/client/**/*",
+      "node_modules/argon2/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": ".next/standalone",
+        "to": "standalone"
+      },
+      {
+        "from": "prisma/migrations",
+        "to": "prisma/migrations"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "build/icon.ico"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "PharmaCare-Setup.exe",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
   }
 }

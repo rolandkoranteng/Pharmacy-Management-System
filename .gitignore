@@ -20,6 +20,16 @@
 # production
 /build
 
+# electron & packaging outputs
+/dist-electron/
+/release/
+
+# local sqlite database files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
 # misc
 .DS_Store
 *.pem

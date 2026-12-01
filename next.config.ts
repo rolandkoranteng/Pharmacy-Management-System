@@ -1,7 +1,11 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  output: "standalone",
+  serverExternalPackages: ["argon2", "@prisma/client"],
+  images: {
+    unoptimized: true,
+  },
   experimental: {
     agentFeedback: true,
   },

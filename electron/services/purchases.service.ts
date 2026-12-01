@@ -1,0 +1,402 @@
+import { z } from "zod";
+import { getPrisma } from "../database/prisma";
+import { AuthenticationService } from "./auth.service";
+import { fromPesewas, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
+
+const CreatePurchaseSchema = z.object({
+  supplierId: z.string().min(1),
+  items: z
+    .array(
+      z.object({
+        medicineId: z.string().min(1),
+        orderedQty: z.number().int().positive(),
+        unitCost: z.number().nonnegative(),
+      })
+    )
+    .min(1, "Add at least one medicine line item"),
+  paidAmount: z.number().nonnegative().default(0),
+  paymentMethod: z.string().trim().min(1).optional().default("Bank Transfer"),
+});
+
+const ReceivePurchaseSchema = z.object({
+  purchaseId: z.string().min(1),
+  receivedItems: z.array(
+    z.object({
+      medicineId: z.string().min(1),
+      qty: z.number().int().positive(),
+      batchNumber: z.string().trim().min(1),
+      expiryDate: z.string().min(4),
+    })
+  ),
+});
+
+const PurchasesCatalogQuerySchema = z.object({
+  search: z.string().optional().default(""),
+  deliveryStatus: z.enum(["All", "Ordered", "Partial", "Received"]).optional().default("All"),
+  paymentStatus: z.enum(["All", "Paid", "Partial", "Pending"]).optional().default("All"),
+  page: z.number().int().min(1).optional().default(1),
+  pageSize: z.number().int().min(1).max(100).optional().default(25),
+});
+
+function mapPurchaseRow(p: {
+  id: string;
+  invoiceNumber: string;
+  createdAt: Date;
+  supplierId: string;
+  supplier: { name: string };
+  deliveryStatus: string;
+  totalCost: number;
+  paidAmount: number;
+  paymentStatus: string;
+  items: Array<{
+    medicineId: string;
+    medicine: { name: string };
+    quantity: number;
+    receivedQty: number;
+    costPrice: number;
+    batchNumber: string;
+    expiryDate: Date | null;
+  }>;
+}) {
+  const totalCost = fromPesewas(p.totalCost);
+  const paidAmount = fromPesewas(p.paidAmount);
+  const balanceDue = Number(Math.max(0, totalCost - paidAmount).toFixed(2));
+  const orderedUnits = p.items.reduce((s, i) => s + i.quantity, 0);
+  const receivedUnits = p.items.reduce((s, i) => s + i.receivedQty, 0);
+  return {
+    id: p.id,
+    poNumber: p.invoiceNumber,
+    date: p.createdAt.toISOString().slice(0, 10),
+    supplierId: p.supplierId,
+    supplierName: p.supplier.name,
+    status: p.deliveryStatus as "Ordered" | "Partial" | "Received",
+    totalCost,
+    paidAmount,
+    balanceDue,
+    paymentStatus: p.paymentStatus as "Paid" | "Pending" | "Partial",
+    itemCount: p.items.length,
+    orderedUnits,
+    receivedUnits,
+    items: p.items.map((i) => ({
+      medicineId: i.medicineId,
+      medicineName: i.medicine.name,
+      orderedQty: i.quantity,
+      receivedQty: i.receivedQty,
+      unitCost: fromPesewas(i.costPrice),
+      batchNumber: i.batchNumber || undefined,
+      expiryDate: i.expiryDate ? i.expiryDate.toISOString().slice(0, 10) : undefined,
+    })),
+  };
+}
+
+export class PurchaseService {
+  static async getAll(userOverride?: SessionUser) {
+    requireSession(userOverride ?? AuthenticationService.getSession());
+    const prisma = await getPrisma();
+    const rows = await prisma.purchase.findMany({
+      include: { supplier: true, items: { include: { medicine: true } } },
+      orderBy: { createdAt: "desc" },
+    });
+    return rows.map(mapPurchaseRow);
+  }
+
+  static async getCatalog(rawQuery: unknown = {}, userOverride?: SessionUser) {
+    requireSession(userOverride ?? AuthenticationService.getSession());
+    const q = PurchasesCatalogQuerySchema.parse(rawQuery ?? {});
+    const prisma = await getPrisma();
+
+    const [rows, settings] = await Promise.all([
+      prisma.purchase.findMany({
+        include: { supplier: true, items: { include: { medicine: true } } },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.pharmacySettings.findUnique({ where: { id: "default" } }),
+    ]);
+
+    const allPurchases = rows.map(mapPurchaseRow);
+    const term = q.search.trim().toLowerCase();
+
+    const filtered = allPurchases.filter((p) => {
+      const delOk = q.deliveryStatus === "All" || p.status === q.deliveryStatus;
+      const payOk = q.paymentStatus === "All" || p.paymentStatus === q.paymentStatus;
+      const termOk =
+        !term ||
+        p.poNumber.toLowerCase().includes(term) ||
+        p.supplierName.toLowerCase().includes(term) ||
+        p.items.some((it) => it.medicineName.toLowerCase().includes(term));
+      return delOk && payOk && termOk;
+    });
+
+    const totalFiltered = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(totalFiltered / q.pageSize));
+    const page = Math.min(q.page, totalPages);
+    const start = (page - 1) * q.pageSize;
+    const purchases = filtered.slice(start, start + q.pageSize);
+
+    const totalSpend = Number(allPurchases.reduce((s, p) => s + p.totalCost, 0).toFixed(2));
+    const totalPaid = Number(allPurchases.reduce((s, p) => s + p.paidAmount, 0).toFixed(2));
+    const outstandingPayables = Number(allPurchases.reduce((s, p) => s + p.balanceDue, 0).toFixed(2));
+    const pendingDeliveries = allPurchases.filter((p) => p.status !== "Received").length;
+    const receivedOrders = allPurchases.filter((p) => p.status === "Received").length;
+
+    return {
+      purchases,
+      summary: {
+        totalOrders: allPurchases.length,
+        totalSpend,
+        totalPaid,
+        outstandingPayables,
+        pendingDeliveries,
+        receivedOrders,
+      },
+      pagination: {
+        page,
+        pageSize: q.pageSize,
+        totalFiltered,
+        totalPages,
+      },
+      currency: settings?.currency ?? "GH₵",
+    };
+  }
+
+  static async getFormData(userOverride?: SessionUser) {
+    requireSession(userOverride ?? AuthenticationService.getSession());
+    const prisma = await getPrisma();
+
+    const [suppliers, medicines, paymentOptions, purchasesCount, settings] = await Promise.all([
+      prisma.supplier.findMany({ orderBy: { name: "asc" } }),
+      prisma.medicine.findMany({
+        where: { isActive: true },
+        include: { batches: true, category: true },
+        orderBy: { name: "asc" },
+      }),
+      prisma.masterOption.findMany({
+        where: { kind: "paymentMethod", active: true },
+        orderBy: { name: "asc" },
+      }),
+      prisma.purchase.count(),
+      prisma.pharmacySettings.findUnique({ where: { id: "default" } }),
+    ]);
+
+    const mappedPaymentMethods = paymentOptions.map((o) => o.name);
+    if (!mappedPaymentMethods.includes("Bank Transfer")) {
+      mappedPaymentMethods.unshift("Bank Transfer");
+    }
+
+    return {
+      suppliers: suppliers.map((s) => ({
+        id: s.id,
+        name: s.name,
+        contactPerson: s.contactPerson,
+        phone: s.phone,
+        paymentTerms: s.paymentTerms,
+      })),
+      medicines: medicines.map((m) => ({
+        id: m.id,
+        name: m.name,
+        sku: m.sku,
+        category: m.category.name,
+        unit: m.unit,
+        costPrice: fromPesewas(m.costPrice),
+        reorderLevel: m.reorderLevel,
+        currentStock: m.batches.reduce((sum, b) => sum + Math.max(0, b.quantity), 0),
+      })),
+      paymentMethods: mappedPaymentMethods,
+      purchasesCount,
+      currency: settings?.currency ?? "GH₵",
+    };
+  }
+
+  static async getById(id: string, userOverride?: SessionUser) {
+    requireSession(userOverride ?? AuthenticationService.getSession());
+    const prisma = await getPrisma();
+    const row = await prisma.purchase.findUnique({
+      where: { id },
+      include: { supplier: true, items: { include: { medicine: true } } },
+    });
+    if (!row) throw new ServiceError("NOT_FOUND", "Purchase order not found.");
+    return mapPurchaseRow(row);
+  }
+
+  static async create(rawInput: unknown, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const input = CreatePurchaseSchema.parse(rawInput);
+    const prisma = await getPrisma();
+
+    const totalCostPesewas = input.items.reduce((s, i) => s + i.orderedQty * toPesewas(i.unitCost), 0);
+    const paidPesewas = toPesewas(input.paidAmount);
+    if (paidPesewas > totalCostPesewas) {
+      throw new ServiceError(
+        "INVALID_PAYMENT_AMOUNT",
+        `Deposit (${fromPesewas(paidPesewas)}) cannot exceed order total (${fromPesewas(totalCostPesewas)}).`
+      );
+    }
+    const paymentStatus = paidPesewas >= totalCostPesewas ? "Paid" : paidPesewas > 0 ? "Partial" : "Pending";
+
+    const poId = await prisma.$transaction(async (tx) => {
+      const supplier = await tx.supplier.findUnique({ where: { id: input.supplierId } });
+      if (!supplier) throw new ServiceError("NOT_FOUND", "Supplier not found.");
+
+      const medIds = Array.from(new Set(input.items.map((i) => i.medicineId)));
+      const foundMeds = await tx.medicine.findMany({
+        where: { id: { in: medIds }, isActive: true },
+        select: { id: true },
+      });
+      if (foundMeds.length !== medIds.length) {
+        throw new ServiceError("INVALID_MEDICINE", "One or more selected medicines are unavailable or archived.");
+      }
+
+      const count = await tx.purchase.count();
+      const invoiceNumber = `PO-${new Date().getFullYear()}-${String(count + 1).padStart(4, "0")}`;
+
+      const po = await tx.purchase.create({
+        data: {
+          supplierId: supplier.id,
+          invoiceNumber,
+          totalCost: totalCostPesewas,
+          paidAmount: paidPesewas,
+          paymentStatus,
+          deliveryStatus: "Ordered",
+        },
+      });
+
+      for (const item of input.items) {
+        await tx.purchaseItem.create({
+          data: {
+            purchaseId: po.id,
+            medicineId: item.medicineId,
+            quantity: item.orderedQty,
+            receivedQty: 0,
+            costPrice: toPesewas(item.unitCost),
+          },
+        });
+      }
+
+      if (paidPesewas > 0) {
+        await tx.payment.create({
+          data: {
+            purchaseId: po.id,
+            amount: paidPesewas,
+            paymentMethod: input.paymentMethod,
+            reference: invoiceNumber,
+            status: paymentStatus === "Paid" ? "Paid" : "Outstanding",
+          },
+        });
+      }
+
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "CREATE_PURCHASE",
+        entity: "Purchase",
+        entityId: po.id,
+        details: `Created ${invoiceNumber} for ${supplier.name}`,
+      });
+
+      return po.id;
+    });
+
+    return this.getById(poId, actor);
+  }
+
+  static async receiveStock(rawInput: unknown, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const input = ReceivePurchaseSchema.parse(rawInput);
+    const prisma = await getPrisma();
+
+    await prisma.$transaction(async (tx) => {
+      const po = await tx.purchase.findUnique({
+        where: { id: input.purchaseId },
+        include: { items: { include: { medicine: true } }, supplier: true },
+      });
+      if (!po) throw new ServiceError("NOT_FOUND", "Purchase order not found.");
+
+      for (const rec of input.receivedItems) {
+        const line = po.items.find((i) => i.medicineId === rec.medicineId);
+        if (!line) continue;
+
+        const nextReceived = Math.min(line.quantity, line.receivedQty + rec.qty);
+        const delta = nextReceived - line.receivedQty;
+        if (delta <= 0) continue;
+
+        await tx.purchaseItem.update({
+          where: { id: line.id },
+          data: {
+            receivedQty: nextReceived,
+            batchNumber: rec.batchNumber,
+            expiryDate: new Date(rec.expiryDate),
+          },
+        });
+
+        const existingBatch = await tx.medicineBatch.findUnique({
+          where: {
+            medicineId_batchNumber: {
+              medicineId: line.medicineId,
+              batchNumber: rec.batchNumber,
+            },
+          },
+        });
+
+        let batchId: string;
+        let prevQty = 0;
+        let newQty = delta;
+
+        if (existingBatch) {
+          prevQty = existingBatch.quantity;
+          newQty = existingBatch.quantity + delta;
+          await tx.medicineBatch.update({
+            where: { id: existingBatch.id },
+            data: { quantity: newQty, expiryDate: new Date(rec.expiryDate) },
+          });
+          batchId = existingBatch.id;
+        } else {
+          const createdBatch = await tx.medicineBatch.create({
+            data: {
+              medicineId: line.medicineId,
+              batchNumber: rec.batchNumber,
+              expiryDate: new Date(rec.expiryDate),
+              quantity: delta,
+              costPrice: line.costPrice,
+              sellingPrice: line.medicine.sellingPrice,
+              supplierId: po.supplierId,
+            },
+          });
+          batchId = createdBatch.id;
+        }
+
+        await tx.stockMovement.create({
+          data: {
+            medicineId: line.medicineId,
+            batchId,
+            movementType: "PURCHASE",
+            quantity: delta,
+            previousQuantity: prevQty,
+            newQuantity: newQty,
+            reference: po.invoiceNumber,
+            reason: `Received ${po.invoiceNumber}`,
+            userId: actor.id,
+          },
+        });
+      }
+
+      const refreshedItems = await tx.purchaseItem.findMany({ where: { purchaseId: po.id } });
+      const allDone = refreshedItems.every((i) => i.receivedQty >= i.quantity);
+      const anyDone = refreshedItems.some((i) => i.receivedQty > 0);
+      await tx.purchase.update({
+        where: { id: po.id },
+        data: { deliveryStatus: allDone ? "Received" : anyDone ? "Partial" : "Ordered" },
+      });
+
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "RECEIVE_PURCHASE",
+        entity: "Purchase",
+        entityId: po.id,
+        details: `Received stock for ${po.invoiceNumber} (${po.supplier.name})`,
+      });
+    });
+
+    return this.getById(input.purchaseId, actor);
+  }
+}
