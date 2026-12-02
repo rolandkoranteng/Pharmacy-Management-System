@@ -11,6 +11,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import {
   PageHeader,
   SearchField,
@@ -69,13 +70,15 @@ export default function DispensingHistoryPage() {
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState("");
   const [search, setSearch] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [page, setPage] = useState(1);
 
   const loadDispensing = useCallback(async () => {
     setLoading(true);
     setErrorMsg("");
     try {
-      const filters = { search, page, pageSize: PAGE_SIZE };
+      const filters = { search, dateFrom, dateTo, page, pageSize: PAGE_SIZE };
       const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
       if (api) {
         const res = await api.prescriptions.getDispensingHistory(filters);
@@ -87,6 +90,8 @@ export default function DispensingHistoryPage() {
       } else {
         const params = new URLSearchParams({
           search: filters.search,
+          dateFrom: filters.dateFrom,
+          dateTo: filters.dateTo,
           page: String(filters.page),
           pageSize: String(filters.pageSize),
         });
@@ -103,7 +108,7 @@ export default function DispensingHistoryPage() {
     } finally {
       setLoading(false);
     }
-  }, [search, page]);
+  }, [search, dateFrom, dateTo, page]);
 
   useEffect(() => {
     if (!hydrated || !currentUser) return;
@@ -183,19 +188,30 @@ export default function DispensingHistoryPage() {
       </div>
 
       <div className={`${panelClass} overflow-hidden`}>
-        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <SearchField
-            value={search}
-            onChange={(val) => {
-              setSearch(val);
+        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col gap-3">
+          <DateRangeFilter
+            dateFrom={dateFrom}
+            dateTo={dateTo}
+            onChange={(from, to) => {
+              setDateFrom(from);
+              setDateTo(to);
               setPage(1);
             }}
-            placeholder="Search medicine, Rx number, receipt, patient, batch, or staff..."
-            className="sm:w-96"
           />
-          <span className="text-xs text-gray-400">
-            {pagination?.totalFiltered ?? 0} dispensing record(s)
-          </span>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
+            <SearchField
+              value={search}
+              onChange={(val) => {
+                setSearch(val);
+                setPage(1);
+              }}
+              placeholder="Search medicine, Rx number, receipt, patient, batch, or staff..."
+              className="sm:w-96"
+            />
+            <span className="text-xs text-gray-400">
+              {pagination?.totalFiltered ?? 0} dispensing record(s)
+            </span>
+          </div>
         </div>
 
         <div className="divide-y divide-black/5 dark:divide-white/5">

@@ -15,6 +15,8 @@ export async function GET(req: Request) {
         customerType: searchParams.get("customerType") ?? "all",
         status: searchParams.get("status") ?? "All",
         paymentMethod: searchParams.get("paymentMethod") ?? "All",
+        dateFrom: searchParams.get("dateFrom") ?? "",
+        dateTo: searchParams.get("dateTo") ?? "",
         page: Number(searchParams.get("page")) || 1,
         pageSize: Number(searchParams.get("pageSize")) || 25,
       },

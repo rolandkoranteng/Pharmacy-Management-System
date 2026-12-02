@@ -11,6 +11,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import {
   PageHeader,
   SearchField,
@@ -73,6 +74,8 @@ export default function CustomerPurchaseHistoryPage() {
   const [customerType, setCustomerType] = useState<"all" | "registered" | "walk-in">("all");
   const [statusFilter, setStatusFilter] = useState<"All" | "Completed" | "Partial" | "Returned">("All");
   const [paymentMethod, setPaymentMethod] = useState("All");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [page, setPage] = useState(1);
 
   const loadHistory = useCallback(async () => {
@@ -84,6 +87,8 @@ export default function CustomerPurchaseHistoryPage() {
         customerType,
         status: statusFilter,
         paymentMethod,
+        dateFrom,
+        dateTo,
         page,
         pageSize: PAGE_SIZE,
       };
@@ -101,6 +106,8 @@ export default function CustomerPurchaseHistoryPage() {
           customerType: filters.customerType,
           status: filters.status,
           paymentMethod: filters.paymentMethod,
+          dateFrom: filters.dateFrom,
+          dateTo: filters.dateTo,
           page: String(filters.page),
           pageSize: String(filters.pageSize),
         });
@@ -117,7 +124,7 @@ export default function CustomerPurchaseHistoryPage() {
     } finally {
       setLoading(false);
     }
-  }, [search, customerType, statusFilter, paymentMethod, page]);
+  }, [search, customerType, statusFilter, paymentMethod, dateFrom, dateTo, page]);
 
   useEffect(() => {
     if (!hydrated || !currentUser) return;
@@ -198,57 +205,68 @@ export default function CustomerPurchaseHistoryPage() {
       </div>
 
       <div className={`${panelClass} overflow-hidden`}>
-        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col lg:flex-row gap-3 justify-between">
-          <SearchField
-            value={search}
-            onChange={(val) => {
-              setSearch(val);
+        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col gap-3">
+          <DateRangeFilter
+            dateFrom={dateFrom}
+            dateTo={dateTo}
+            onChange={(from, to) => {
+              setDateFrom(from);
+              setDateTo(to);
               setPage(1);
             }}
-            placeholder="Search customer, phone, receipt, or medicine..."
-            className="lg:w-80"
           />
-          <div className="flex flex-wrap items-center gap-2.5">
-            <select
-              value={customerType}
-              onChange={(e) => {
-                setCustomerType(e.target.value as "all" | "registered" | "walk-in");
+          <div className="flex flex-col lg:flex-row gap-3 justify-between pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
+            <SearchField
+              value={search}
+              onChange={(val) => {
+                setSearch(val);
                 setPage(1);
               }}
-              className={selectClass}
-            >
-              <option value="all">All Customers</option>
-              <option value="registered">Registered Only</option>
-              <option value="walk-in">Walk-in Only</option>
-            </select>
-            <select
-              value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value as "All" | "Completed" | "Partial" | "Returned");
-                setPage(1);
-              }}
-              className={selectClass}
-            >
-              <option value="All">All Statuses</option>
-              <option value="Completed">Completed</option>
-              <option value="Partial">Partial</option>
-              <option value="Returned">Returned</option>
-            </select>
-            <select
-              value={paymentMethod}
-              onChange={(e) => {
-                setPaymentMethod(e.target.value);
-                setPage(1);
-              }}
-              className={selectClass}
-            >
-              <option value="All">All Payment Methods</option>
-              {paymentMethods.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
+              placeholder="Search customer, phone, receipt, or medicine..."
+              className="lg:w-80"
+            />
+            <div className="flex flex-wrap items-center gap-2.5">
+              <select
+                value={customerType}
+                onChange={(e) => {
+                  setCustomerType(e.target.value as "all" | "registered" | "walk-in");
+                  setPage(1);
+                }}
+                className={selectClass}
+              >
+                <option value="all">All Customers</option>
+                <option value="registered">Registered Only</option>
+                <option value="walk-in">Walk-in Only</option>
+              </select>
+              <select
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value as "All" | "Completed" | "Partial" | "Returned");
+                  setPage(1);
+                }}
+                className={selectClass}
+              >
+                <option value="All">All Statuses</option>
+                <option value="Completed">Completed</option>
+                <option value="Partial">Partial</option>
+                <option value="Returned">Returned</option>
+              </select>
+              <select
+                value={paymentMethod}
+                onChange={(e) => {
+                  setPaymentMethod(e.target.value);
+                  setPage(1);
+                }}
+                className={selectClass}
+              >
+                <option value="All">All Payment Methods</option>
+                {paymentMethods.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
 

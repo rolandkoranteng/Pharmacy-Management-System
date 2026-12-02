@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
-import { fromPesewas, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
+import { buildCreatedAtRange, fromPesewas, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
 
 const CreatePurchaseSchema = z.object({
   supplierId: z.string().min(1),
@@ -34,6 +34,8 @@ const PurchasesCatalogQuerySchema = z.object({
   search: z.string().optional().default(""),
   deliveryStatus: z.enum(["All", "Ordered", "Partial", "Received"]).optional().default("All"),
   paymentStatus: z.enum(["All", "Paid", "Partial", "Pending"]).optional().default("All"),
+  dateFrom: z.string().optional().default(""),
+  dateTo: z.string().optional().default(""),
   page: z.number().int().min(1).optional().default(1),
   pageSize: z.number().int().min(1).max(100).optional().default(25),
 });
@@ -105,8 +107,10 @@ export class PurchaseService {
     const q = PurchasesCatalogQuerySchema.parse(rawQuery ?? {});
     const prisma = await getPrisma();
 
+    const createdAtRange = buildCreatedAtRange(q.dateFrom, q.dateTo);
     const [rows, settings] = await Promise.all([
       prisma.purchase.findMany({
+        where: createdAtRange ? { createdAt: createdAtRange } : undefined,
         include: { supplier: true, items: { include: { medicine: true } } },
         orderBy: { createdAt: "desc" },
       }),

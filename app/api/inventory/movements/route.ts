@@ -13,6 +13,8 @@ export async function GET(req: Request) {
       {
         search: searchParams.get("search") ?? "",
         type: searchParams.get("type") ?? "all",
+        dateFrom: searchParams.get("dateFrom") ?? "",
+        dateTo: searchParams.get("dateTo") ?? "",
         page: Number(searchParams.get("page")) || 1,
         pageSize: Number(searchParams.get("pageSize")) || 25,
       },

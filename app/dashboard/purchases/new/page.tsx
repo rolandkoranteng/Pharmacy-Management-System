@@ -167,6 +167,9 @@ export default function NewPurchasePage() {
       }
 
       await refreshFromBackend();
+      setPaidAmount(0);
+      setItems(medicines[0] ? [{ medicineId: medicines[0].id, orderedQty: 10, unitCost: medicines[0].costPrice }] : []);
+      setSubmitting(false);
       router.push(`/dashboard/purchases/${createdPo.id}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to create purchase order.");

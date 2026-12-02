@@ -15,12 +15,12 @@ import {
   Wallet,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import {
   PageHeader,
   SearchField,
   StatCard,
   StatusBadge,
-  inputClass,
   panelClass,
   secondaryBtnClass,
   selectClass,
@@ -245,54 +245,43 @@ export default function ActivityLogsPage() {
       </div>
 
       <div className={`${panelClass} overflow-hidden`}>
-        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <SearchField
-            value={query}
-            onChange={(val) => {
-              setQuery(val);
+        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col gap-3">
+          <DateRangeFilter
+            dateFrom={dateFrom}
+            dateTo={dateTo}
+            onChange={(from, to) => {
+              setDateFrom(from);
+              setDateTo(to);
               setPage(1);
             }}
-            placeholder="Search action, entity, details, or staff actor..."
-            className="lg:w-80"
           />
-          <div className="flex flex-wrap items-center gap-2.5">
-            <select
-              value={actorFilter}
-              onChange={(e) => {
-                setActorFilter(e.target.value);
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
+            <SearchField
+              value={query}
+              onChange={(val) => {
+                setQuery(val);
                 setPage(1);
               }}
-              className={selectClass}
-            >
-              <option value="All">All Staff Actors</option>
-              {(payload?.actors ?? []).map((actor) => (
-                <option key={actor} value={actor}>
-                  {actor}
-                </option>
-              ))}
-            </select>
-            <input
-              type="date"
-              value={dateFrom}
-              onChange={(e) => {
-                setDateFrom(e.target.value);
-                setPage(1);
-              }}
-              className={inputClass}
-              style={{ width: "auto" }}
-              title="From date"
+              placeholder="Search action, entity, details, or staff actor..."
+              className="lg:w-80"
             />
-            <input
-              type="date"
-              value={dateTo}
-              onChange={(e) => {
-                setDateTo(e.target.value);
-                setPage(1);
-              }}
-              className={inputClass}
-              style={{ width: "auto" }}
-              title="To date"
-            />
+            <div className="flex flex-wrap items-center gap-2.5">
+              <select
+                value={actorFilter}
+                onChange={(e) => {
+                  setActorFilter(e.target.value);
+                  setPage(1);
+                }}
+                className={selectClass}
+              >
+                <option value="All">All Staff Actors</option>
+                {(payload?.actors ?? []).map((actor) => (
+                  <option key={actor} value={actor}>
+                    {actor}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
 

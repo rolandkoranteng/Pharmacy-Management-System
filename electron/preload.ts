@@ -102,7 +102,7 @@ const pharmaAPI = {
   },
   reports: {
     getDashboardStats: () => invoke("reports:getDashboardStats"),
-    getDashboardOverview: (days?: number) => invoke("reports:getDashboardOverview", days),
+    getDashboardOverview: (query?: unknown) => invoke("reports:getDashboardOverview", query),
     getSalesReport: (query?: unknown) => invoke("reports:getSalesReport", query),
     getInventoryReport: (query?: unknown) => invoke("reports:getInventoryReport", query),
     getFinancialReport: (query?: unknown) => invoke("reports:getFinancialReport", query),

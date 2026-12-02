@@ -13,6 +13,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import {
   PageHeader,
   SearchField,
@@ -96,6 +97,8 @@ function ReturnsContent() {
   const [restock, setRestock] = useState(true);
   const [search, setSearch] = useState("");
   const [restockFilter, setRestockFilter] = useState<"all" | "restocked" | "written-off">("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [doneMsg, setDoneMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -103,7 +106,7 @@ function ReturnsContent() {
   const loadReturnsData = useCallback(async () => {
     setLoading(true);
     try {
-      const filters = { search, restocked: restockFilter };
+      const filters = { search, restocked: restockFilter, dateFrom, dateTo };
       const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
       let nextData: ReturnsPayload | null = null;
       if (api) {
@@ -141,7 +144,7 @@ function ReturnsContent() {
     } finally {
       setLoading(false);
     }
-  }, [search, restockFilter, preselectedSaleId]);
+  }, [search, restockFilter, dateFrom, dateTo, preselectedSaleId]);
 
   useEffect(() => {
     if (!hydrated || !currentUser) return;
@@ -419,24 +422,35 @@ function ReturnsContent() {
 
         {/* Refund Log */}
         <div className={`${panelClass} lg:col-span-2 overflow-hidden`}>
-          <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col sm:flex-row gap-3 justify-between items-stretch sm:items-center">
-            <h2 className="font-bold text-gray-900 dark:text-slate-100">Refund Log</h2>
-            <div className="flex flex-col sm:flex-row gap-2.5">
-              <SearchField
-                value={search}
-                onChange={setSearch}
-                placeholder="Search receipt, customer, or medicine..."
-                className="sm:w-64"
-              />
-              <select
-                value={restockFilter}
-                onChange={(e) => setRestockFilter(e.target.value as any)}
-                className={selectClass}
-              >
-                <option value="all">All Types</option>
-                <option value="restocked">Restocked</option>
-                <option value="written-off">Written Off</option>
-              </select>
+          <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col gap-3">
+            <DateRangeFilter
+              dateFrom={dateFrom}
+              dateTo={dateTo}
+              onChange={(from, to) => {
+                setDateFrom(from);
+                setDateTo(to);
+              }}
+              compact
+            />
+            <div className="flex flex-col sm:flex-row gap-3 justify-between items-stretch sm:items-center pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
+              <h2 className="font-bold text-gray-900 dark:text-slate-100">Refund Log</h2>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <SearchField
+                  value={search}
+                  onChange={setSearch}
+                  placeholder="Search receipt, customer, or medicine..."
+                  className="sm:w-64"
+                />
+                <select
+                  value={restockFilter}
+                  onChange={(e) => setRestockFilter(e.target.value as any)}
+                  className={selectClass}
+                >
+                  <option value="all">All Types</option>
+                  <option value="restocked">Restocked</option>
+                  <option value="written-off">Written Off</option>
+                </select>
+              </div>
             </div>
           </div>
 

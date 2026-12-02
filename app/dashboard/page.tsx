@@ -9,16 +9,15 @@ import {
   Wallet,
   Plus,
   ArrowRight,
-  Clock,
   FileText,
   Truck,
   TrendingUp,
-  ChevronDown,
   PackageCheck,
   RefreshCw,
 } from "lucide-react";
 import type { DashboardOverview } from "@/electron/services/reports.service";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { DateRangeFilter, getPresetDateRange } from "@/components/pharma/date-range-filter";
 import { StatCard, StatusBadge, formatDateShort, formatMoney, panelClass } from "@/components/pharma/ui-kit";
 
 function DynamicRevenueChart({
@@ -159,25 +158,36 @@ function DynamicRevenueChart({
 
 export default function DashboardPage() {
   const { db, currentUser, hydrated } = usePharma();
-  const [range, setRange] = useState<7 | 30>(7);
+  const initialRange = useMemo(() => getPresetDateRange("7d"), []);
+  const [dateFrom, setDateFrom] = useState(initialRange.dateFrom);
+  const [dateTo, setDateTo] = useState(initialRange.dateTo);
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState("");
 
-  const loadOverview = useCallback(async (days: 7 | 30) => {
+  const loadOverview = useCallback(async (from: string, to: string) => {
     setLoading(true);
     setErrorMsg("");
     try {
+      const isAllTime = !from && !to;
+      const query = isAllTime ? { all: true } : { dateFrom: from, dateTo: to };
       const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
       if (api) {
-        const res = await api.reports.getDashboardOverview(days);
+        const res = await api.reports.getDashboardOverview(query);
         if (!res.ok) {
           setErrorMsg(res.error);
           return;
         }
         setOverview(res.data);
       } else {
-        const res = await fetch(`/api/dashboard?days=${days}`, { cache: "no-store" });
+        const params = new URLSearchParams();
+        if (isAllTime) {
+          params.set("all", "1");
+        } else {
+          if (from) params.set("dateFrom", from);
+          if (to) params.set("dateTo", to);
+        }
+        const res = await fetch(`/api/dashboard?${params.toString()}`, { cache: "no-store" });
         const json = await res.json();
         if (!json.ok) {
           setErrorMsg(json.error || "Failed to load dashboard overview.");
@@ -194,14 +204,21 @@ export default function DashboardPage() {
 
   useEffect(() => {
     if (!hydrated || !currentUser) return;
-    void loadOverview(range);
-  }, [hydrated, currentUser, range, loadOverview]);
+    void loadOverview(dateFrom, dateTo);
+  }, [hydrated, currentUser, dateFrom, dateTo, loadOverview]);
 
   const cur = overview?.pharmacy.currency ?? db.settings.currency;
   const pharmacyName = overview?.pharmacy.pharmacyName ?? db.settings.pharmacyName;
   const branchName = overview?.pharmacy.branchName ?? db.settings.branchName;
   const kpis = overview?.kpis;
   const firstName = (currentUser?.fullName ?? db.settings.ownerName).split(" ")[0];
+  const isAllTime = !dateFrom && !dateTo;
+  const granularity = overview?.period?.granularity ?? "daily";
+  const periodTitle = isAllTime
+    ? "All Time"
+    : dateFrom === dateTo
+      ? formatDateShort(dateFrom)
+      : `${overview?.days ?? 7}d`;
 
   const growthLabel =
     kpis && kpis.salesGrowthPct !== 0
@@ -211,7 +228,7 @@ export default function DashboardPage() {
   return (
     <div className="max-w-[1400px] mx-auto">
       {/* Page heading */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5">
         <div>
           <h1 className="text-2xl md:text-3xl font-bold text-gray-900 dark:text-slate-100">
             Good morning, {firstName}
@@ -224,21 +241,12 @@ export default function DashboardPage() {
         <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
           <button
             type="button"
-            onClick={() => void loadOverview(range)}
+            onClick={() => void loadOverview(dateFrom, dateTo)}
             className="flex items-center justify-center w-10 h-10 text-gray-500 dark:text-slate-400 bg-white dark:bg-[#0f1117] border-[0.5px] border-black/5 dark:border-white/5 rounded-xl hover:bg-gray-50 dark:hover:bg-[#151b2b] transition-colors shadow-sm cursor-pointer"
             title="Refresh live stats"
             aria-label="Refresh dashboard"
           >
             <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-          </button>
-          <button
-            type="button"
-            onClick={() => setRange((r) => (r === 7 ? 30 : 7))}
-            className="flex items-center gap-2 text-sm text-gray-600 dark:text-slate-300 bg-white dark:bg-[#0f1117] border-[0.5px] border-black/5 dark:border-white/5 px-4 py-2 rounded-xl hover:bg-gray-50 dark:hover:bg-[#151b2b] transition-colors font-medium shadow-sm cursor-pointer"
-          >
-            <Clock className="h-4 w-4 text-gray-400 dark:text-slate-500" />
-            {range === 7 ? "Last 7 days" : "Last 30 days"}
-            <ChevronDown className="h-3.5 w-3.5 text-gray-400 dark:text-slate-500" />
           </button>
           <Link
             href="/dashboard/sales/pos"
@@ -247,6 +255,18 @@ export default function DashboardPage() {
             <Plus className="h-4 w-4" /> New Sale (POS)
           </Link>
         </div>
+      </div>
+
+      {/* Period / Date Range Filter */}
+      <div className={`${panelClass} p-4 mb-6`}>
+        <DateRangeFilter
+          dateFrom={dateFrom}
+          dateTo={dateTo}
+          onChange={(from, to) => {
+            setDateFrom(from);
+            setDateTo(to);
+          }}
+        />
       </div>
 
       {errorMsg && (
@@ -260,10 +280,10 @@ export default function DashboardPage() {
         <StatCard
           icon={<ShoppingCart className="h-5 w-5 text-indigo-500" />}
           iconBg="bg-indigo-50 dark:bg-indigo-500/10"
-          label={`Sales (${range}d)`}
+          label={`Sales (${periodTitle})`}
           value={formatMoney(kpis?.periodSales ?? 0, cur)}
-          change={growthLabel}
-          sub={`${kpis?.periodReceiptCount ?? 0} receipts in window`}
+          change={isAllTime ? undefined : growthLabel}
+          sub={`${kpis?.periodReceiptCount ?? 0} receipts in period`}
           positive={(kpis?.salesGrowthPct ?? 0) >= 0}
         />
         <StatCard
@@ -286,7 +306,7 @@ export default function DashboardPage() {
         <StatCard
           icon={<Wallet className="h-5 w-5 text-emerald-500" />}
           iconBg="bg-emerald-50 dark:bg-emerald-500/10"
-          label="Cashflow Balance"
+          label={`Cashflow (${periodTitle})`}
           value={formatMoney(kpis?.cashflowBalance ?? 0, cur)}
           change={`${kpis?.pendingPrescriptions ?? 0} Rx`}
           sub="Pending prescriptions"
@@ -301,16 +321,23 @@ export default function DashboardPage() {
             <div>
               <h2 className="font-bold text-gray-900 dark:text-slate-100 text-lg">Sales Statistics</h2>
               <p className="text-xs text-gray-500 dark:text-slate-400">
-                Daily counter & prescription dispensing revenue ({range === 7 ? "7-day" : "30-day"} SQLite ledger)
+                {granularity === "hourly"
+                  ? "Hourly counter & prescription dispensing revenue"
+                  : granularity === "monthly"
+                    ? "Monthly counter & prescription dispensing revenue"
+                    : "Daily counter & prescription dispensing revenue"}{" "}
+                ({periodTitle} · SQLite ledger)
               </p>
             </div>
             <div className="flex items-center gap-3 text-sm">
               <span className="text-gray-500 dark:text-slate-400 font-medium">
                 {formatMoney(kpis?.totalSales ?? 0, cur)} all-time
               </span>
-              <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-semibold bg-emerald-50 dark:bg-emerald-500/10 px-2.5 py-0.5 rounded-full text-xs">
-                <TrendingUp className="h-3 w-3" /> {growthLabel}
-              </span>
+              {!isAllTime && (
+                <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-semibold bg-emerald-50 dark:bg-emerald-500/10 px-2.5 py-0.5 rounded-full text-xs">
+                  <TrendingUp className="h-3 w-3" /> {growthLabel}
+                </span>
+              )}
             </div>
           </div>
 

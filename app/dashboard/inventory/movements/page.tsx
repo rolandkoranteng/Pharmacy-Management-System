@@ -11,6 +11,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import { InventoryTabs, type InventoryTabCounts } from "@/components/pharma/inventory-tabs";
 import {
   PageHeader,
@@ -67,13 +68,15 @@ export default function StockMovementsPage() {
 
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<"all" | "sale" | "purchase" | "adjustment" | "return">("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [page, setPage] = useState(1);
 
   const loadMovements = useCallback(async () => {
     setLoading(true);
     setErrorMsg("");
     try {
-      const filters = { search, type: typeFilter, page, pageSize: PAGE_SIZE };
+      const filters = { search, type: typeFilter, dateFrom, dateTo, page, pageSize: PAGE_SIZE };
       const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
       if (api) {
         const res = await api.inventory.getMovementsCatalog(filters);
@@ -86,6 +89,8 @@ export default function StockMovementsPage() {
         const params = new URLSearchParams({
           search: filters.search,
           type: filters.type,
+          dateFrom: filters.dateFrom,
+          dateTo: filters.dateTo,
           page: String(filters.page),
           pageSize: String(filters.pageSize),
         });
@@ -102,7 +107,7 @@ export default function StockMovementsPage() {
     } finally {
       setLoading(false);
     }
-  }, [search, typeFilter, page]);
+  }, [search, typeFilter, dateFrom, dateTo, page]);
 
   useEffect(() => {
     if (!hydrated || !currentUser) return;
@@ -175,30 +180,41 @@ export default function StockMovementsPage() {
       </div>
 
       <div className={`${panelClass} overflow-hidden`}>
-        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col sm:flex-row gap-3 justify-between">
-          <SearchField
-            value={search}
-            onChange={(val) => {
-              setSearch(val);
+        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col gap-3">
+          <DateRangeFilter
+            dateFrom={dateFrom}
+            dateTo={dateTo}
+            onChange={(from, to) => {
+              setDateFrom(from);
+              setDateTo(to);
               setPage(1);
             }}
-            placeholder="Search medicine, batch, reason, ref, or staff..."
-            className="sm:w-80"
           />
-          <select
-            value={typeFilter}
-            onChange={(e) => {
-              setTypeFilter(e.target.value as "all" | "sale" | "purchase" | "adjustment" | "return");
-              setPage(1);
-            }}
-            className={selectClass}
-          >
-            <option value="all">All Movement Types</option>
-            <option value="sale">Sale</option>
-            <option value="purchase">Purchase</option>
-            <option value="return">Return</option>
-            <option value="adjustment">Adjustment</option>
-          </select>
+          <div className="flex flex-col sm:flex-row gap-3 justify-between pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
+            <SearchField
+              value={search}
+              onChange={(val) => {
+                setSearch(val);
+                setPage(1);
+              }}
+              placeholder="Search medicine, batch, reason, ref, or staff..."
+              className="sm:w-80"
+            />
+            <select
+              value={typeFilter}
+              onChange={(e) => {
+                setTypeFilter(e.target.value as "all" | "sale" | "purchase" | "adjustment" | "return");
+                setPage(1);
+              }}
+              className={selectClass}
+            >
+              <option value="all">All Movement Types</option>
+              <option value="sale">Sale</option>
+              <option value="purchase">Purchase</option>
+              <option value="return">Return</option>
+              <option value="adjustment">Adjustment</option>
+            </select>
+          </div>
         </div>
 
         <div className="overflow-x-auto">

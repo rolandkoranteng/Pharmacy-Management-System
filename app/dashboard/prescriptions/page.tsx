@@ -13,6 +13,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import {
   PageHeader,
   SearchField,
@@ -77,6 +78,8 @@ export default function PrescriptionsPage() {
 
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"All" | "Pending" | "Partially Dispensed" | "Dispensed">("All");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [page, setPage] = useState(1);
 
   const loadPrescriptions = useCallback(async () => {
@@ -86,6 +89,8 @@ export default function PrescriptionsPage() {
       const filters = {
         search,
         status: statusFilter,
+        dateFrom,
+        dateTo,
         page,
         pageSize: PAGE_SIZE,
       };
@@ -101,6 +106,8 @@ export default function PrescriptionsPage() {
         const params = new URLSearchParams({
           search: filters.search,
           status: filters.status,
+          dateFrom: filters.dateFrom,
+          dateTo: filters.dateTo,
           page: String(filters.page),
           pageSize: String(filters.pageSize),
         });
@@ -117,7 +124,7 @@ export default function PrescriptionsPage() {
     } finally {
       setLoading(false);
     }
-  }, [search, statusFilter, page]);
+  }, [search, statusFilter, dateFrom, dateTo, page]);
 
   useEffect(() => {
     if (!hydrated || !currentUser) return;
@@ -204,29 +211,40 @@ export default function PrescriptionsPage() {
       </div>
 
       <div className={`${panelClass} overflow-hidden`}>
-        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col sm:flex-row gap-3 justify-between">
-          <SearchField
-            value={search}
-            onChange={(val) => {
-              setSearch(val);
+        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col gap-3">
+          <DateRangeFilter
+            dateFrom={dateFrom}
+            dateTo={dateTo}
+            onChange={(from, to) => {
+              setDateFrom(from);
+              setDateTo(to);
               setPage(1);
             }}
-            placeholder="Search Rx number, patient, prescriber, clinic, or medicine..."
-            className="sm:w-96"
           />
-          <select
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.target.value as "All" | "Pending" | "Partially Dispensed" | "Dispensed");
-              setPage(1);
-            }}
-            className={selectClass}
-          >
-            <option value="All">All Statuses</option>
-            <option value="Pending">Pending</option>
-            <option value="Partially Dispensed">Partially Dispensed</option>
-            <option value="Dispensed">Dispensed</option>
-          </select>
+          <div className="flex flex-col sm:flex-row gap-3 justify-between pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
+            <SearchField
+              value={search}
+              onChange={(val) => {
+                setSearch(val);
+                setPage(1);
+              }}
+              placeholder="Search Rx number, patient, prescriber, clinic, or medicine..."
+              className="sm:w-96"
+            />
+            <select
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value as "All" | "Pending" | "Partially Dispensed" | "Dispensed");
+                setPage(1);
+              }}
+              className={selectClass}
+            >
+              <option value="All">All Statuses</option>
+              <option value="Pending">Pending</option>
+              <option value="Partially Dispensed">Partially Dispensed</option>
+              <option value="Dispensed">Dispensed</option>
+            </select>
+          </div>
         </div>
 
         <div className="overflow-x-auto">

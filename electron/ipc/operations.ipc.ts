@@ -42,7 +42,7 @@ export function registerOperationsIpc(): void {
   registerIpc("accounting:deleteExpense", (compositeId: string) => ExpenseService.deleteExpense(compositeId));
 
   registerIpc("reports:getDashboardStats", () => ReportService.getDashboardStats());
-  registerIpc("reports:getDashboardOverview", (days?: number) => ReportService.getDashboardOverview(days));
+  registerIpc("reports:getDashboardOverview", (query?: unknown) => ReportService.getDashboardOverview(query));
   registerIpc("reports:getSalesReport", (query?: unknown) => ReportService.getSalesReport(query));
   registerIpc("reports:getInventoryReport", (query?: unknown) => ReportService.getInventoryReport(query));
   registerIpc("reports:getFinancialReport", (query?: unknown) => ReportService.getFinancialReport(query));

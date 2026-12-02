@@ -10,8 +10,17 @@ export async function GET(req: Request) {
       throw new ServiceError("UNAUTHORIZED", "Authentication required.");
     }
     const { searchParams } = new URL(req.url);
-    const daysParam = Number(searchParams.get("days")) === 30 ? 30 : 7;
-    const data = await ReportService.getDashboardOverview(daysParam, user);
+    const dateFrom = searchParams.get("dateFrom") ?? "";
+    const dateTo = searchParams.get("dateTo") ?? "";
+    const all = searchParams.get("all") === "1" || searchParams.get("all") === "true";
+    const daysParam = searchParams.get("days");
+    const query =
+      dateFrom || dateTo || all
+        ? { dateFrom, dateTo, all }
+        : Number(daysParam) === 30
+          ? 30
+          : 7;
+    const data = await ReportService.getDashboardOverview(query, user);
     return NextResponse.json({ ok: true, data });
   } catch (err) {
     return handleAuthError(err);

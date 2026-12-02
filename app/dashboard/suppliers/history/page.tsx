@@ -11,6 +11,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import {
   PageHeader,
   SearchField,
@@ -73,6 +74,8 @@ export default function SupplierPurchaseHistoryPage() {
   const [supplierId, setSupplierId] = useState("All");
   const [deliveryStatus, setDeliveryStatus] = useState<"All" | "Ordered" | "Partial" | "Received">("All");
   const [paymentStatus, setPaymentStatus] = useState<"All" | "Paid" | "Partial" | "Pending">("All");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [page, setPage] = useState(1);
 
   const loadHistory = useCallback(async () => {
@@ -84,6 +87,8 @@ export default function SupplierPurchaseHistoryPage() {
         supplierId,
         deliveryStatus,
         paymentStatus,
+        dateFrom,
+        dateTo,
         page,
         pageSize: PAGE_SIZE,
       };
@@ -101,6 +106,8 @@ export default function SupplierPurchaseHistoryPage() {
           supplierId: filters.supplierId,
           deliveryStatus: filters.deliveryStatus,
           paymentStatus: filters.paymentStatus,
+          dateFrom: filters.dateFrom,
+          dateTo: filters.dateTo,
           page: String(filters.page),
           pageSize: String(filters.pageSize),
         });
@@ -117,7 +124,7 @@ export default function SupplierPurchaseHistoryPage() {
     } finally {
       setLoading(false);
     }
-  }, [search, supplierId, deliveryStatus, paymentStatus, page]);
+  }, [search, supplierId, deliveryStatus, paymentStatus, dateFrom, dateTo, page]);
 
   useEffect(() => {
     if (!hydrated || !currentUser) return;
@@ -198,58 +205,69 @@ export default function SupplierPurchaseHistoryPage() {
       </div>
 
       <div className={`${panelClass} overflow-hidden`}>
-        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col lg:flex-row gap-3 justify-between">
-          <SearchField
-            value={search}
-            onChange={(val) => {
-              setSearch(val);
+        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col gap-3">
+          <DateRangeFilter
+            dateFrom={dateFrom}
+            dateTo={dateTo}
+            onChange={(from, to) => {
+              setDateFrom(from);
+              setDateTo(to);
               setPage(1);
             }}
-            placeholder="Search PO number, supplier, or medicine..."
-            className="lg:w-72"
           />
-          <div className="flex flex-wrap items-center gap-2.5">
-            <select
-              value={supplierId}
-              onChange={(e) => {
-                setSupplierId(e.target.value);
+          <div className="flex flex-col lg:flex-row gap-3 justify-between pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
+            <SearchField
+              value={search}
+              onChange={(val) => {
+                setSearch(val);
                 setPage(1);
               }}
-              className={selectClass}
-            >
-              <option value="All">All Suppliers</option>
-              {suppliers.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
-                </option>
-              ))}
-            </select>
-            <select
-              value={deliveryStatus}
-              onChange={(e) => {
-                setDeliveryStatus(e.target.value as "All" | "Ordered" | "Partial" | "Received");
-                setPage(1);
-              }}
-              className={selectClass}
-            >
-              <option value="All">All Delivery Statuses</option>
-              <option value="Ordered">Ordered</option>
-              <option value="Partial">Partial</option>
-              <option value="Received">Received</option>
-            </select>
-            <select
-              value={paymentStatus}
-              onChange={(e) => {
-                setPaymentStatus(e.target.value as "All" | "Paid" | "Partial" | "Pending");
-                setPage(1);
-              }}
-              className={selectClass}
-            >
-              <option value="All">All Payment Statuses</option>
-              <option value="Paid">Paid</option>
-              <option value="Partial">Partial</option>
-              <option value="Pending">Pending</option>
-            </select>
+              placeholder="Search PO number, supplier, or medicine..."
+              className="lg:w-72"
+            />
+            <div className="flex flex-wrap items-center gap-2.5">
+              <select
+                value={supplierId}
+                onChange={(e) => {
+                  setSupplierId(e.target.value);
+                  setPage(1);
+                }}
+                className={selectClass}
+              >
+                <option value="All">All Suppliers</option>
+                {suppliers.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={deliveryStatus}
+                onChange={(e) => {
+                  setDeliveryStatus(e.target.value as "All" | "Ordered" | "Partial" | "Received");
+                  setPage(1);
+                }}
+                className={selectClass}
+              >
+                <option value="All">All Delivery Statuses</option>
+                <option value="Ordered">Ordered</option>
+                <option value="Partial">Partial</option>
+                <option value="Received">Received</option>
+              </select>
+              <select
+                value={paymentStatus}
+                onChange={(e) => {
+                  setPaymentStatus(e.target.value as "All" | "Paid" | "Partial" | "Pending");
+                  setPage(1);
+                }}
+                className={selectClass}
+              >
+                <option value="All">All Payment Statuses</option>
+                <option value="Paid">Paid</option>
+                <option value="Partial">Partial</option>
+                <option value="Pending">Pending</option>
+              </select>
+            </div>
           </div>
         </div>
 

@@ -128,6 +128,8 @@ export interface PharmaDesktopAPI {
     getMovementsCatalog: (query?: {
       search?: string;
       type?: "all" | "sale" | "purchase" | "adjustment" | "return";
+      dateFrom?: string;
+      dateTo?: string;
       page?: number;
       pageSize?: number;
     }) => Promise<IpcResponse<any>>;
@@ -151,6 +153,8 @@ export interface PharmaDesktopAPI {
     getReturnsData: (query?: {
       search?: string;
       restocked?: "all" | "restocked" | "written-off";
+      dateFrom?: string;
+      dateTo?: string;
     }) => Promise<IpcResponse<any>>;
   };
   purchases: {
@@ -159,6 +163,8 @@ export interface PharmaDesktopAPI {
       search?: string;
       deliveryStatus?: "All" | "Ordered" | "Partial" | "Received";
       paymentStatus?: "All" | "Paid" | "Partial" | "Pending";
+      dateFrom?: string;
+      dateTo?: string;
       page?: number;
       pageSize?: number;
     }) => Promise<IpcResponse<any>>;
@@ -179,6 +185,8 @@ export interface PharmaDesktopAPI {
       supplierId?: string;
       deliveryStatus?: "All" | "Ordered" | "Partial" | "Received";
       paymentStatus?: "All" | "Paid" | "Partial" | "Pending";
+      dateFrom?: string;
+      dateTo?: string;
       page?: number;
       pageSize?: number;
     }) => Promise<IpcResponse<any>>;
@@ -200,6 +208,8 @@ export interface PharmaDesktopAPI {
       customerType?: "all" | "registered" | "walk-in";
       status?: "All" | "Completed" | "Partial" | "Returned";
       paymentMethod?: string;
+      dateFrom?: string;
+      dateTo?: string;
       page?: number;
       pageSize?: number;
     }) => Promise<IpcResponse<any>>;
@@ -212,11 +222,15 @@ export interface PharmaDesktopAPI {
     getCatalog: (query?: {
       search?: string;
       status?: "All" | "Pending" | "Partially Dispensed" | "Dispensed";
+      dateFrom?: string;
+      dateTo?: string;
       page?: number;
       pageSize?: number;
     }) => Promise<IpcResponse<any>>;
     getDispensingHistory: (query?: {
       search?: string;
+      dateFrom?: string;
+      dateTo?: string;
       page?: number;
       pageSize?: number;
     }) => Promise<IpcResponse<any>>;
@@ -246,7 +260,9 @@ export interface PharmaDesktopAPI {
   };
   reports: {
     getDashboardStats: () => Promise<IpcResponse<any>>;
-    getDashboardOverview: (days?: 7 | 30) => Promise<IpcResponse<any>>;
+    getDashboardOverview: (
+      query?: number | { days?: number; dateFrom?: string; dateTo?: string; all?: boolean }
+    ) => Promise<IpcResponse<any>>;
     getSalesReport: (query?: {
       search?: string;
       status?: "All" | "Completed" | "Partial" | "Returned";

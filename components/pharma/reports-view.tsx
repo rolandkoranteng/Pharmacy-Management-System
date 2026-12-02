@@ -13,6 +13,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import {
   PageHeader,
   SearchField,
@@ -21,7 +22,6 @@ import {
   TabLinks,
   formatDateShort,
   formatMoney,
-  inputClass,
   panelClass,
   secondaryBtnClass,
   selectClass,
@@ -542,31 +542,10 @@ export function ReportsView({ kind }: { kind: ReportKind }) {
     return () => clearTimeout(t);
   }, [hydrated, currentUser, loadActiveReport]);
 
-  function applyPeriodPreset(preset: "all" | "today" | "7d" | "30d" | "month") {
-    const now = new Date();
-    const toIso = now.toISOString().slice(0, 10);
-    if (preset === "all") {
-      setDateFrom("");
-      setDateTo("");
-      return;
-    }
-    if (preset === "today") {
-      setDateFrom(toIso);
-      setDateTo(toIso);
-      return;
-    }
-    if (preset === "month") {
-      const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
-        .toISOString()
-        .slice(0, 10);
-      setDateFrom(monthStart);
-      setDateTo(toIso);
-      return;
-    }
-    const days = preset === "7d" ? 6 : 29;
-    setDateFrom(new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10));
-    setDateTo(toIso);
-  }
+  const handleDateRangeChange = (from: string, to: string) => {
+    setDateFrom(from);
+    setDateTo(to);
+  };
 
   const cur =
     (kind === "sales"
@@ -778,67 +757,7 @@ export function ReportsView({ kind }: { kind: ReportKind }) {
           </div>
 
           <div className={`${panelClass} p-4 flex flex-col gap-3`}>
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("all")}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium ${
-                    !dateFrom && !dateTo
-                      ? "bg-indigo-600 text-white"
-                      : "bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300"
-                  }`}
-                >
-                  All Time
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("today")}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-                >
-                  Today
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("7d")}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-                >
-                  Last 7 Days
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("30d")}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-                >
-                  Last 30 Days
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("month")}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-                >
-                  This Month
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="text-xs text-gray-500 dark:text-slate-400">From</label>
-                <input
-                  type="date"
-                  value={dateFrom}
-                  onChange={(e) => setDateFrom(e.target.value)}
-                  className={inputClass}
-                  style={{ width: "auto" }}
-                />
-                <label className="text-xs text-gray-500 dark:text-slate-400">To</label>
-                <input
-                  type="date"
-                  value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                  className={inputClass}
-                  style={{ width: "auto" }}
-                />
-              </div>
-            </div>
+            <DateRangeFilter dateFrom={dateFrom} dateTo={dateTo} onChange={handleDateRangeChange} />
 
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
               <SearchField
@@ -1354,67 +1273,7 @@ export function ReportsView({ kind }: { kind: ReportKind }) {
           </div>
 
           <div className={`${panelClass} p-4 flex flex-col gap-3`}>
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("all")}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium ${
-                    !dateFrom && !dateTo
-                      ? "bg-indigo-600 text-white"
-                      : "bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300"
-                  }`}
-                >
-                  All Time
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("today")}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-                >
-                  Today
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("7d")}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-                >
-                  Last 7 Days
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("30d")}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-                >
-                  Last 30 Days
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("month")}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-                >
-                  This Month
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="text-xs text-gray-500 dark:text-slate-400">From</label>
-                <input
-                  type="date"
-                  value={dateFrom}
-                  onChange={(e) => setDateFrom(e.target.value)}
-                  className={inputClass}
-                  style={{ width: "auto" }}
-                />
-                <label className="text-xs text-gray-500 dark:text-slate-400">To</label>
-                <input
-                  type="date"
-                  value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                  className={inputClass}
-                  style={{ width: "auto" }}
-                />
-              </div>
-            </div>
+            <DateRangeFilter dateFrom={dateFrom} dateTo={dateTo} onChange={handleDateRangeChange} />
 
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
               <SearchField
@@ -1700,49 +1559,7 @@ export function ReportsView({ kind }: { kind: ReportKind }) {
           </div>
 
           <div className={`${panelClass} p-4 flex flex-col gap-3`}>
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("all")}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium ${
-                    !dateFrom && !dateTo
-                      ? "bg-indigo-600 text-white"
-                      : "bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300"
-                  }`}
-                >
-                  All Time
-                </button>
-                {(["today", "7d", "30d", "month"] as const).map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => applyPeriodPreset(preset)}
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-                  >
-                    {preset === "today" ? "Today" : preset === "7d" ? "Last 7 Days" : preset === "30d" ? "Last 30 Days" : "This Month"}
-                  </button>
-                ))}
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="text-xs text-gray-500 dark:text-slate-400">From</label>
-                <input
-                  type="date"
-                  value={dateFrom}
-                  onChange={(e) => setDateFrom(e.target.value)}
-                  className={inputClass}
-                  style={{ width: "auto" }}
-                />
-                <label className="text-xs text-gray-500 dark:text-slate-400">To</label>
-                <input
-                  type="date"
-                  value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                  className={inputClass}
-                  style={{ width: "auto" }}
-                />
-              </div>
-            </div>
+            <DateRangeFilter dateFrom={dateFrom} dateTo={dateTo} onChange={handleDateRangeChange} />
 
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
               <SearchField
@@ -2131,49 +1948,7 @@ export function ReportsView({ kind }: { kind: ReportKind }) {
           </div>
 
           <div className={`${panelClass} p-4 flex flex-col gap-3`}>
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => applyPeriodPreset("all")}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium ${
-                    !dateFrom && !dateTo
-                      ? "bg-indigo-600 text-white"
-                      : "bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300"
-                  }`}
-                >
-                  All Time
-                </button>
-                {(["today", "7d", "30d", "month"] as const).map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => applyPeriodPreset(preset)}
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-                  >
-                    {preset === "today" ? "Today" : preset === "7d" ? "Last 7 Days" : preset === "30d" ? "Last 30 Days" : "This Month"}
-                  </button>
-                ))}
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="text-xs text-gray-500 dark:text-slate-400">From</label>
-                <input
-                  type="date"
-                  value={dateFrom}
-                  onChange={(e) => setDateFrom(e.target.value)}
-                  className={inputClass}
-                  style={{ width: "auto" }}
-                />
-                <label className="text-xs text-gray-500 dark:text-slate-400">To</label>
-                <input
-                  type="date"
-                  value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                  className={inputClass}
-                  style={{ width: "auto" }}
-                />
-              </div>
-            </div>
+            <DateRangeFilter dateFrom={dateFrom} dateTo={dateTo} onChange={handleDateRangeChange} />
 
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
               <SearchField

@@ -12,6 +12,8 @@ export async function GET(req: Request) {
       {
         search: searchParams.get("search") ?? "",
         restocked: searchParams.get("restocked") ?? "all",
+        dateFrom: searchParams.get("dateFrom") ?? "",
+        dateTo: searchParams.get("dateTo") ?? "",
       },
       user
     );

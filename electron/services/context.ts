@@ -46,6 +46,19 @@ export function fromPesewas(pesewas: number): number {
   return Number((pesewas / 100).toFixed(2));
 }
 
+export function buildCreatedAtRange(
+  dateFrom?: string,
+  dateTo?: string
+): { gte?: Date; lte?: Date } | undefined {
+  const from = dateFrom?.trim() ?? "";
+  const to = dateTo?.trim() ?? "";
+  if (!from && !to) return undefined;
+  const createdAt: { gte?: Date; lte?: Date } = {};
+  if (from) createdAt.gte = new Date(`${from}T00:00:00.000Z`);
+  if (to) createdAt.lte = new Date(`${to}T23:59:59.999Z`);
+  return createdAt;
+}
+
 export async function recordAudit(
   tx: PrismaClient | Prisma.TransactionClient,
   params: {

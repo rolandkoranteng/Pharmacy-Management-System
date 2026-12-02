@@ -16,6 +16,7 @@ import {
   AlertCircle,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import {
   PageHeader,
   SearchField,
@@ -24,7 +25,6 @@ import {
   TabLinks,
   formatDateShort,
   formatMoney,
-  inputClass,
   panelClass,
   primaryBtnClass,
   secondaryBtnClass,
@@ -254,64 +254,55 @@ export default function SalesHistoryPage() {
 
       <div className={`${panelClass} overflow-hidden`}>
         {/* Filter bar */}
-        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-center">
-          <SearchField
-            value={query}
-            onChange={(val) => {
-              setQuery(val);
+        <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col gap-3">
+          <DateRangeFilter
+            dateFrom={dateFrom}
+            dateTo={dateTo}
+            onChange={(from, to) => {
+              setDateFrom(from);
+              setDateTo(to);
               setPage(1);
             }}
-            placeholder="Search receipt no, customer, or medicine..."
-            className="lg:col-span-4"
           />
-          <select
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.target.value as any);
-              setPage(1);
-            }}
-            className={`${selectClass} lg:col-span-2`}
-          >
-            <option value="All">All Statuses</option>
-            <option value="Completed">Completed</option>
-            <option value="Partial">Partial</option>
-            <option value="Returned">Returned</option>
-          </select>
-          <select
-            value={paymentFilter}
-            onChange={(e) => {
-              setPaymentFilter(e.target.value);
-              setPage(1);
-            }}
-            className={`${selectClass} lg:col-span-2`}
-          >
-            <option value="All">All Payments</option>
-            {paymentMethods.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
-          </select>
-          <input
-            type="date"
-            value={dateFrom}
-            onChange={(e) => {
-              setDateFrom(e.target.value);
-              setPage(1);
-            }}
-            className={`${inputClass} lg:col-span-2`}
-            title="From date"
-          />
-          <input
-            type="date"
-            value={dateTo}
-            onChange={(e) => {
-              setDateTo(e.target.value);
-              setPage(1);
-            }}
-            className={`${inputClass} lg:col-span-2`}
-            title="To date"
-          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-center pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
+            <SearchField
+              value={query}
+              onChange={(val) => {
+                setQuery(val);
+                setPage(1);
+              }}
+              placeholder="Search receipt no, customer, or medicine..."
+              className="lg:col-span-6"
+            />
+            <select
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value as any);
+                setPage(1);
+              }}
+              className={`${selectClass} lg:col-span-3`}
+            >
+              <option value="All">All Statuses</option>
+              <option value="Completed">Completed</option>
+              <option value="Partial">Partial</option>
+              <option value="Returned">Returned</option>
+            </select>
+            <select
+              value={paymentFilter}
+              onChange={(e) => {
+                setPaymentFilter(e.target.value);
+                setPage(1);
+              }}
+              className={`${selectClass} lg:col-span-3`}
+            >
+              <option value="All">All Payments</option>
+              {paymentMethods.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         <div className="overflow-x-auto">

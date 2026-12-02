@@ -5,7 +5,12 @@ import { fromPesewas, requireSession, type SessionUser } from "./context";
 import { InventoryService } from "./inventory.service";
 import { ExpenseService } from "./expenses.service";
 
-const DaysSchema = z.union([z.literal(7), z.literal(30)]).default(7);
+const DashboardOverviewQuerySchema = z.object({
+  days: z.coerce.number().int().min(1).max(366).optional(),
+  dateFrom: z.string().optional().default(""),
+  dateTo: z.string().optional().default(""),
+  all: z.boolean().optional().default(false),
+});
 
 const SalesReportQuerySchema = z.object({
   search: z.string().optional().default(""),
@@ -98,7 +103,13 @@ function buildDateRange(dateFrom: string, dateTo: string) {
 }
 
 export type DashboardOverview = {
-  days: 7 | 30;
+  days: number;
+  period: {
+    dateFrom: string;
+    dateTo: string;
+    isAllTime: boolean;
+    granularity: "hourly" | "daily" | "monthly";
+  };
   pharmacy: {
     pharmacyName: string;
     branchName: string;
@@ -163,21 +174,74 @@ export class ReportService {
     return overview.kpis;
   }
 
-  static async getDashboardOverview(rawDays: unknown = 7, userOverride?: SessionUser): Promise<DashboardOverview> {
+  static async getDashboardOverview(
+    rawQuery: unknown = 7,
+    userOverride?: SessionUser
+  ): Promise<DashboardOverview> {
     requireSession(userOverride ?? AuthenticationService.getSession());
-    const parsedDays = DaysSchema.safeParse(Number(rawDays) === 30 ? 30 : 7);
-    const days: 7 | 30 = parsedDays.success ? parsedDays.data : 7;
+    const normalizedInput =
+      typeof rawQuery === "number"
+        ? { days: rawQuery === 30 ? 30 : 7 }
+        : rawQuery && typeof rawQuery === "object"
+          ? rawQuery
+          : { days: 7 };
+    const q = DashboardOverviewQuerySchema.parse(normalizedInput);
 
     const prisma = await getPrisma();
     const now = new Date();
-    const startOfTodayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-    const periodStart = new Date(startOfTodayUtc.getTime() - (days - 1) * 24 * 60 * 60 * 1000);
-    const prevPeriodStart = new Date(periodStart.getTime() - days * 24 * 60 * 60 * 1000);
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const todayYmd = now.toISOString().slice(0, 10);
+    const startOfTodayUtc = new Date(`${todayYmd}T00:00:00.000Z`);
+    const endOfTodayUtc = new Date(`${todayYmd}T23:59:59.999Z`);
+
+    const hasExplicitRange = Boolean(q.dateFrom?.trim() || q.dateTo?.trim());
+    const isAllTime = q.all && !hasExplicitRange;
+
+    let periodStart: Date;
+    let periodEnd: Date;
+    let prevPeriodStart: Date;
+    let prevPeriodEnd: Date;
+    let days: number;
+    let resolvedDateFrom: string;
+    let resolvedDateTo: string;
+
+    if (isAllTime) {
+      days = 30;
+      periodStart = new Date(0);
+      periodEnd = endOfTodayUtc;
+      prevPeriodStart = new Date(0);
+      prevPeriodEnd = new Date(0);
+      resolvedDateFrom = "";
+      resolvedDateTo = "";
+    } else if (hasExplicitRange) {
+      resolvedDateFrom = q.dateFrom?.trim() || q.dateTo!.trim();
+      resolvedDateTo = q.dateTo?.trim() || resolvedDateFrom;
+      periodStart = new Date(`${resolvedDateFrom}T00:00:00.000Z`);
+      periodEnd = new Date(`${resolvedDateTo}T23:59:59.999Z`);
+      if (periodStart > periodEnd) {
+        const swap = periodStart;
+        periodStart = new Date(`${resolvedDateTo}T00:00:00.000Z`);
+        periodEnd = new Date(`${resolvedDateFrom}T23:59:59.999Z`);
+        const tmp = resolvedDateFrom;
+        resolvedDateFrom = resolvedDateTo;
+        resolvedDateTo = tmp;
+      }
+      days = Math.max(1, Math.min(366, Math.round((periodEnd.getTime() - periodStart.getTime()) / DAY_MS)));
+      prevPeriodStart = new Date(periodStart.getTime() - days * DAY_MS);
+      prevPeriodEnd = new Date(periodStart.getTime() - 1);
+    } else {
+      days = q.days === 30 ? 30 : 7;
+      periodStart = new Date(startOfTodayUtc.getTime() - (days - 1) * DAY_MS);
+      periodEnd = endOfTodayUtc;
+      prevPeriodStart = new Date(periodStart.getTime() - days * DAY_MS);
+      prevPeriodEnd = new Date(periodStart.getTime() - 1);
+      resolvedDateFrom = periodStart.toISOString().slice(0, 10);
+      resolvedDateTo = todayYmd;
+    }
 
     const [
       settingsRow,
       allSales,
-      recentSales,
       batches,
       skuCount,
       expenses,
@@ -189,7 +253,6 @@ export class ReportService {
     ] = await Promise.all([
       prisma.pharmacySettings.findUnique({ where: { id: "default" } }),
       prisma.sale.findMany({ orderBy: { createdAt: "desc" } }),
-      prisma.sale.findMany({ orderBy: { createdAt: "desc" }, take: 6 }),
       prisma.medicineBatch.findMany(),
       prisma.medicine.count({ where: { isActive: true } }),
       prisma.expense.findMany(),
@@ -206,47 +269,93 @@ export class ReportService {
       InventoryService.getExpiringOrExpired(expiryAlertDays, userOverride),
     ]);
 
-    // Build continuous daily series for the selected window
-    const seriesMap = new Map<string, { totalPesewas: number; count: number }>();
-    for (let i = 0; i < days; i++) {
-      const d = new Date(periodStart.getTime() + i * 24 * 60 * 60 * 1000);
-      const key = d.toISOString().slice(0, 10);
-      seriesMap.set(key, { totalPesewas: 0, count: 0 });
+    const granularity: "hourly" | "daily" | "monthly" =
+      !isAllTime && days === 1
+        ? "hourly"
+        : isAllTime || days > 90
+          ? "monthly"
+          : "daily";
+
+    const seriesMap = new Map<string, { label: string; totalPesewas: number; count: number }>();
+    if (granularity === "hourly") {
+      for (let h = 0; h < 24; h++) {
+        const key = String(h).padStart(2, "0");
+        const suffix = h < 12 ? "am" : "pm";
+        const hr12 = h % 12 === 0 ? 12 : h % 12;
+        seriesMap.set(key, { label: `${hr12}${suffix}`, totalPesewas: 0, count: 0 });
+      }
+    } else if (granularity === "monthly") {
+      const monthStartDate = isAllTime
+        ? new Date(
+            Date.UTC(
+              (allSales[allSales.length - 1]?.createdAt ?? now).getUTCFullYear(),
+              (allSales[allSales.length - 1]?.createdAt ?? now).getUTCMonth(),
+              1
+            )
+          )
+        : new Date(Date.UTC(periodStart.getUTCFullYear(), periodStart.getUTCMonth(), 1));
+      const monthEndDate = isAllTime ? now : periodEnd;
+      let curMonth = new Date(monthStartDate.getTime());
+      while (curMonth <= monthEndDate) {
+        const key = curMonth.toISOString().slice(0, 7);
+        const label = curMonth.toLocaleDateString("en-US", {
+          month: "short",
+          year: "2-digit",
+          timeZone: "UTC",
+        });
+        seriesMap.set(key, { label, totalPesewas: 0, count: 0 });
+        curMonth = new Date(Date.UTC(curMonth.getUTCFullYear(), curMonth.getUTCMonth() + 1, 1));
+      }
+    } else {
+      for (let i = 0; i < days; i++) {
+        const d = new Date(periodStart.getTime() + i * DAY_MS);
+        const key = d.toISOString().slice(0, 10);
+        const label = d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+        seriesMap.set(key, { label, totalPesewas: 0, count: 0 });
+      }
     }
 
     let allSalesPesewas = 0;
     let periodSalesPesewas = 0;
     let periodReceiptCount = 0;
     let prevPeriodSalesPesewas = 0;
+    const recentSales: typeof allSales = [];
 
     for (const sale of allSales) {
       allSalesPesewas += sale.total;
-      if (sale.createdAt >= periodStart) {
+      const inPeriod = isAllTime || (sale.createdAt >= periodStart && sale.createdAt <= periodEnd);
+      if (inPeriod) {
         periodSalesPesewas += sale.total;
         periodReceiptCount += 1;
-        const key = sale.createdAt.toISOString().slice(0, 10);
+        if (recentSales.length < 6) {
+          recentSales.push(sale);
+        }
+        const key =
+          granularity === "hourly"
+            ? String(sale.createdAt.getUTCHours()).padStart(2, "0")
+            : granularity === "monthly"
+              ? sale.createdAt.toISOString().slice(0, 7)
+              : sale.createdAt.toISOString().slice(0, 10);
         const bucket = seriesMap.get(key);
         if (bucket) {
           bucket.totalPesewas += sale.total;
           bucket.count += 1;
         }
-      } else if (sale.createdAt >= prevPeriodStart && sale.createdAt < periodStart) {
+      } else if (!isAllTime && sale.createdAt >= prevPeriodStart && sale.createdAt <= prevPeriodEnd) {
         prevPeriodSalesPesewas += sale.total;
       }
     }
 
-    const dailySeries = Array.from(seriesMap.entries()).map(([date, info]) => {
-      const d = new Date(date + "T00:00:00Z");
-      return {
-        date,
-        label: d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }),
-        total: fromPesewas(info.totalPesewas),
-        count: info.count,
-      };
-    });
+    const dailySeries = Array.from(seriesMap.entries()).map(([date, info]) => ({
+      date,
+      label: info.label,
+      total: fromPesewas(info.totalPesewas),
+      count: info.count,
+    }));
 
-    const salesGrowthPct =
-      prevPeriodSalesPesewas > 0
+    const salesGrowthPct = isAllTime
+      ? 0
+      : prevPeriodSalesPesewas > 0
         ? Math.round(((periodSalesPesewas - prevPeriodSalesPesewas) / prevPeriodSalesPesewas) * 100)
         : periodSalesPesewas > 0
           ? 100
@@ -254,13 +363,25 @@ export class ReportService {
 
     const totalStockUnits = batches.reduce((s, b) => s + Math.max(0, b.quantity), 0);
     const stockRetailPesewas = batches.reduce((s, b) => s + Math.max(0, b.quantity) * b.sellingPrice, 0);
-    const incomePesewas = payments.filter((p) => p.saleId !== null).reduce((s, p) => s + p.amount, 0);
+    const incomePesewas = payments
+      .filter((p) => p.saleId !== null && (isAllTime || (p.createdAt >= periodStart && p.createdAt <= periodEnd)))
+      .reduce((s, p) => s + p.amount, 0);
     const expensePesewas =
-      payments.filter((p) => p.purchaseId !== null).reduce((s, p) => s + p.amount, 0) +
-      expenses.reduce((s, e) => s + e.amount, 0);
+      payments
+        .filter((p) => p.purchaseId !== null && (isAllTime || (p.createdAt >= periodStart && p.createdAt <= periodEnd)))
+        .reduce((s, p) => s + p.amount, 0) +
+      expenses
+        .filter((e) => isAllTime || (e.createdAt >= periodStart && e.createdAt <= periodEnd))
+        .reduce((s, e) => s + e.amount, 0);
 
     return {
       days,
+      period: {
+        dateFrom: resolvedDateFrom,
+        dateTo: resolvedDateTo,
+        isAllTime,
+        granularity,
+      },
       pharmacy: {
         pharmacyName: settingsRow?.pharmacyName ?? "PharmaCare Pharmacy",
         branchName: settingsRow?.branchName ?? "Main Branch",

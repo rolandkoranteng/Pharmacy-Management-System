@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
-import { fromPesewas, recordAudit, requireRole, requireSession, ServiceError, type SessionUser } from "./context";
+import { buildCreatedAtRange, fromPesewas, recordAudit, requireRole, requireSession, ServiceError, type SessionUser } from "./context";
 
 const AdjustStockSchema = z.object({
   medicineId: z.string().min(1),
@@ -45,6 +45,8 @@ const ExpiringQuerySchema = z.object({
 const MovementsQuerySchema = z.object({
   search: z.string().optional().default(""),
   type: z.enum(["all", "sale", "purchase", "adjustment", "return"]).optional().default("all"),
+  dateFrom: z.string().optional().default(""),
+  dateTo: z.string().optional().default(""),
   page: z.number().int().min(1).optional().default(1),
   pageSize: z.number().int().min(1).max(100).optional().default(25),
 });
@@ -551,8 +553,10 @@ export class InventoryService {
     const prisma = await getPrisma();
     const now = new Date();
 
+    const createdAtRange = buildCreatedAtRange(q.dateFrom, q.dateTo);
     const [rows, settings] = await Promise.all([
       prisma.stockMovement.findMany({
+        where: createdAtRange ? { createdAt: createdAtRange } : undefined,
         include: {
           medicine: true,
           batch: true,

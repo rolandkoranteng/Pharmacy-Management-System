@@ -19,8 +19,8 @@ export default function NewPrescriptionPage() {
   const [items, setItems] = useState([
     {
       medicineId: db.medicines[0]?.id ?? "",
-      dosage: "1 cap TID x 5 days",
-      duration: "5 days",
+      dosage: "",
+      duration: "",
       quantity: 1,
     },
   ]);
@@ -38,10 +38,23 @@ export default function NewPrescriptionPage() {
       notes,
       items: items.map((it) => ({
         ...it,
+        dosage: it.dosage.trim() || "As directed",
         medicineName: db.medicines.find((m) => m.id === it.medicineId)?.name ?? "Medicine",
         dispensed: false,
       })),
     });
+    setPrescriberName("");
+    setClinicName("");
+    setDiagnosis("");
+    setNotes("");
+    setItems([
+      {
+        medicineId: db.medicines[0]?.id ?? "",
+        dosage: "",
+        duration: "",
+        quantity: 1,
+      },
+    ]);
     router.push(`/dashboard/prescriptions/${created.id}`);
   }
 
@@ -54,7 +67,7 @@ export default function NewPrescriptionPage() {
         actions={<Link href="/dashboard/prescriptions" className={secondaryBtnClass}>Cancel</Link>}
       />
 
-      <form onSubmit={handleSubmit} className={`${panelClass} p-6 flex flex-col gap-5`}>
+      <form onSubmit={handleSubmit} autoComplete="off" className={`${panelClass} p-6 flex flex-col gap-5`}>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">Patient</label>
@@ -86,7 +99,7 @@ export default function NewPrescriptionPage() {
               onClick={() =>
                 setItems((prev) => [
                   ...prev,
-                  { medicineId: db.medicines[0]?.id ?? "", dosage: "1 tab BD", duration: "7 days", quantity: 1 },
+                  { medicineId: db.medicines[0]?.id ?? "", dosage: "", duration: "", quantity: 1 },
                 ])
               }
               className={secondaryBtnClass}
@@ -114,10 +127,12 @@ export default function NewPrescriptionPage() {
                 <div className="sm:col-span-4">
                   <label className="text-[11px] text-gray-500 mb-1 block">Dosage Sig</label>
                   <input
+                    required
                     value={line.dosage}
                     onChange={(e) =>
                       setItems((prev) => prev.map((p, i) => (i === idx ? { ...p, dosage: e.target.value } : p)))
                     }
+                    placeholder="e.g. 1 tab BD x 7 days"
                     className={inputClass}
                   />
                 </div>

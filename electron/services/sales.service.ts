@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
-import { fromPesewas, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
+import { buildCreatedAtRange, fromPesewas, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
 import { CustomerService } from "./customers.service";
 import { MedicineService } from "./medicines.service";
 
@@ -42,6 +42,8 @@ const ReturnSchema = z.object({
 const ReturnsQuerySchema = z.object({
   search: z.string().optional().default(""),
   restocked: z.enum(["all", "restocked", "written-off"]).optional().default("all"),
+  dateFrom: z.string().optional().default(""),
+  dateTo: z.string().optional().default(""),
 });
 
 const SalesHistoryQuerySchema = z.object({
@@ -130,10 +132,9 @@ export class SalesService {
     if (q.paymentMethod && q.paymentMethod !== "All") {
       where.paymentMethod = q.paymentMethod;
     }
-    if (q.dateFrom || q.dateTo) {
-      where.createdAt = {};
-      if (q.dateFrom) where.createdAt.gte = new Date(`${q.dateFrom}T00:00:00.000Z`);
-      if (q.dateTo) where.createdAt.lte = new Date(`${q.dateTo}T23:59:59.999Z`);
+    const createdAtRange = buildCreatedAtRange(q.dateFrom, q.dateTo);
+    if (createdAtRange) {
+      where.createdAt = createdAtRange;
     }
     const term = q.search.trim();
     if (term) {
@@ -615,15 +616,36 @@ export class SalesService {
     const q = ReturnsQuerySchema.parse(rawQuery ?? {});
     const prisma = await getPrisma();
 
-    const [salesRows, allReturns, settings] = await Promise.all([
+    const returnsRange = buildCreatedAtRange(q.dateFrom, q.dateTo);
+    const [salesRows, returnRows, settings] = await Promise.all([
       prisma.sale.findMany({
         where: { status: { not: "Returned" } },
         include: { items: { include: { medicine: true } }, returns: true },
         orderBy: { createdAt: "desc" },
       }),
-      this.getReturns(actor),
+      prisma.saleReturn.findMany({
+        where: returnsRange ? { createdAt: returnsRange } : undefined,
+        orderBy: { createdAt: "desc" },
+      }),
       prisma.pharmacySettings.findUnique({ where: { id: "default" } }),
     ]);
+
+    const allReturns = returnRows.map((r) => ({
+      id: r.id,
+      saleId: r.saleId,
+      receiptNo: r.receiptNumber,
+      date: r.createdAt.toISOString(),
+      customerName: r.customerName,
+      items: JSON.parse(r.itemsJson) as Array<{
+        medicineId: string;
+        medicineName: string;
+        quantity: number;
+        refundAmount: number;
+      }>,
+      totalRefund: fromPesewas(r.totalRefund),
+      reason: r.reason,
+      restocked: r.restocked,
+    }));
 
     const eligibleSales = salesRows
       .map((s) => {

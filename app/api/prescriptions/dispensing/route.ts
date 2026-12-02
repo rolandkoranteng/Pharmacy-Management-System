@@ -12,6 +12,8 @@ export async function GET(req: Request) {
     const data = await PrescriptionService.getDispensingHistory(
       {
         search: searchParams.get("search") ?? "",
+        dateFrom: searchParams.get("dateFrom") ?? "",
+        dateTo: searchParams.get("dateTo") ?? "",
         page: Number(searchParams.get("page")) || 1,
         pageSize: Number(searchParams.get("pageSize")) || 25,
       },

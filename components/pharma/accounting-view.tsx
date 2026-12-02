@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import {
   PageHeader,
   SearchField,
@@ -358,32 +359,10 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
   const paidExpenses = summary?.paidExpenses ?? 0;
   const netSettledCashflow = Number((paidIncome - paidExpenses).toFixed(2));
 
-  function applyPeriodPreset(preset: "all" | "today" | "7d" | "30d" | "month") {
-    const now = new Date();
-    const toIso = now.toISOString().slice(0, 10);
-    if (preset === "all") {
-      setDateFrom("");
-      setDateTo("");
-      return;
-    }
-    if (preset === "today") {
-      setDateFrom(toIso);
-      setDateTo(toIso);
-      return;
-    }
-    if (preset === "month") {
-      const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
-        .toISOString()
-        .slice(0, 10);
-      setDateFrom(monthStart);
-      setDateTo(toIso);
-      return;
-    }
-    const days = preset === "7d" ? 6 : 29;
-    const fromIso = new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    setDateFrom(fromIso);
-    setDateTo(toIso);
-  }
+  const handleDateRangeChange = (from: string, to: string) => {
+    setDateFrom(from);
+    setDateTo(to);
+  };
 
   function handleExportProfitLossCsv() {
     if (!pl) return;
@@ -658,67 +637,8 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
 
       {mode === "profit-loss" ? (
         <div className="flex flex-col gap-6">
-          <div className={`${panelClass} p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3`}>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-semibold text-gray-500 dark:text-slate-400 mr-1">Period:</span>
-              <button
-                type="button"
-                onClick={() => applyPeriodPreset("all")}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium ${
-                  !dateFrom && !dateTo
-                    ? "bg-indigo-600 text-white"
-                    : "bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300"
-                }`}
-              >
-                All Time
-              </button>
-              <button
-                type="button"
-                onClick={() => applyPeriodPreset("today")}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-              >
-                Today
-              </button>
-              <button
-                type="button"
-                onClick={() => applyPeriodPreset("7d")}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-              >
-                Last 7 Days
-              </button>
-              <button
-                type="button"
-                onClick={() => applyPeriodPreset("30d")}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-              >
-                Last 30 Days
-              </button>
-              <button
-                type="button"
-                onClick={() => applyPeriodPreset("month")}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 dark:bg-[#1e293b] text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700"
-              >
-                This Month
-              </button>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="text-xs text-gray-500 dark:text-slate-400">From</label>
-              <input
-                type="date"
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-                className={inputClass}
-                style={{ width: "auto" }}
-              />
-              <label className="text-xs text-gray-500 dark:text-slate-400">To</label>
-              <input
-                type="date"
-                value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
-                className={inputClass}
-                style={{ width: "auto" }}
-              />
-            </div>
+          <div className={`${panelClass} p-4`}>
+            <DateRangeFilter dateFrom={dateFrom} dateTo={dateTo} onChange={handleDateRangeChange} />
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1016,13 +936,20 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
               mode === "income" || mode === "expenses" ? "lg:col-span-2" : "lg:col-span-3"
             } overflow-hidden`}
           >
-            <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <SearchField
-                value={search}
-                onChange={setSearch}
-                placeholder="Search category, description, or method..."
-                className="lg:w-72"
+            <div className="p-4 border-b-[0.5px] border-black/5 dark:border-white/5 flex flex-col gap-3">
+              <DateRangeFilter
+                dateFrom={dateFrom}
+                dateTo={dateTo}
+                onChange={handleDateRangeChange}
+                compact
               />
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-2 border-t-[0.5px] border-black/5 dark:border-white/5">
+                <SearchField
+                  value={search}
+                  onChange={setSearch}
+                  placeholder="Search category, description, or method..."
+                  className="lg:w-72"
+                />
               <div className="flex flex-wrap items-center gap-2.5">
                 {(mode === "overview" || mode === "payments") && (
                   <select
@@ -1109,6 +1036,7 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
                     </button>
                   </div>
                 )}
+              </div>
               </div>
             </div>
 

@@ -380,6 +380,16 @@ describe("PharmaCare Offline Backend Integration Suite", () => {
     const overview30 = await ReportService.getDashboardOverview(30);
     expect(overview30.days).toBe(30);
     expect(overview30.dailySeries.length).toBe(30);
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const overviewToday = await ReportService.getDashboardOverview({ dateFrom: todayIso, dateTo: todayIso });
+    expect(overviewToday.period.granularity).toBe("hourly");
+    expect(overviewToday.dailySeries.length).toBe(24);
+    expect(overviewToday.kpis.periodReceiptCount).toBeGreaterThanOrEqual(1);
+
+    const overviewAll = await ReportService.getDashboardOverview({ all: true });
+    expect(overviewAll.period.isAllTime).toBe(true);
+    expect(overviewAll.kpis.periodSales).toBe(overviewAll.kpis.totalSales);
   });
 
   it("12. Loads live POS catalog with sellable vs expired stock and persists POS checkout", async () => {
@@ -1430,5 +1440,63 @@ describe("PharmaCare Offline Backend Integration Suite", () => {
         code: "FORBIDDEN",
       });
     }
+  });
+
+  it("44. Filters purchases, supplier/customer history, movements, prescriptions, dispensing, and returns by date range", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const pastDate = "2020-01-01";
+
+    const [
+      purchasesToday,
+      purchasesPast,
+      supplierHistToday,
+      supplierHistPast,
+      customerHistToday,
+      customerHistPast,
+      movementsToday,
+      movementsPast,
+      rxToday,
+      rxPast,
+      dispToday,
+      dispPast,
+      returnsToday,
+      returnsPast,
+    ] = await Promise.all([
+      PurchaseService.getCatalog({ dateFrom: today, dateTo: today }),
+      PurchaseService.getCatalog({ dateFrom: pastDate, dateTo: pastDate }),
+      SupplierService.getPurchaseHistory({ dateFrom: today, dateTo: today }),
+      SupplierService.getPurchaseHistory({ dateFrom: pastDate, dateTo: pastDate }),
+      CustomerService.getPurchaseHistory({ dateFrom: today, dateTo: today }),
+      CustomerService.getPurchaseHistory({ dateFrom: pastDate, dateTo: pastDate }),
+      InventoryService.getMovementsCatalog({ dateFrom: today, dateTo: today }),
+      InventoryService.getMovementsCatalog({ dateFrom: pastDate, dateTo: pastDate }),
+      PrescriptionService.getCatalog({ dateFrom: today, dateTo: today }),
+      PrescriptionService.getCatalog({ dateFrom: pastDate, dateTo: pastDate }),
+      PrescriptionService.getDispensingHistory({ dateFrom: today, dateTo: today }),
+      PrescriptionService.getDispensingHistory({ dateFrom: pastDate, dateTo: pastDate }),
+      SalesService.getReturnsData({ dateFrom: today, dateTo: today }),
+      SalesService.getReturnsData({ dateFrom: pastDate, dateTo: pastDate }),
+    ]);
+
+    expect(purchasesToday.purchases.length).toBeGreaterThanOrEqual(1);
+    expect(purchasesPast.purchases.length).toBe(0);
+
+    expect(supplierHistToday.records.length).toBeGreaterThanOrEqual(1);
+    expect(supplierHistPast.records.length).toBe(0);
+
+    expect(customerHistToday.records.length).toBeGreaterThanOrEqual(1);
+    expect(customerHistPast.records.length).toBe(0);
+
+    expect(movementsToday.movements.length).toBeGreaterThanOrEqual(1);
+    expect(movementsPast.movements.length).toBe(0);
+
+    expect(rxToday.prescriptions.length).toBeGreaterThanOrEqual(1);
+    expect(rxPast.prescriptions.length).toBe(0);
+
+    expect(dispToday.records.length).toBeGreaterThanOrEqual(1);
+    expect(dispPast.records.length).toBe(0);
+
+    expect(returnsToday.returns.length).toBeGreaterThanOrEqual(1);
+    expect(returnsPast.returns.length).toBe(0);
   });
 });

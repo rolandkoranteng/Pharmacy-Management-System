@@ -14,6 +14,8 @@ export async function GET(req: Request) {
         search: searchParams.get("search") ?? "",
         deliveryStatus: searchParams.get("deliveryStatus") ?? "All",
         paymentStatus: searchParams.get("paymentStatus") ?? "All",
+        dateFrom: searchParams.get("dateFrom") ?? "",
+        dateTo: searchParams.get("dateTo") ?? "",
         page: Number(searchParams.get("page")) || 1,
         pageSize: Number(searchParams.get("pageSize")) || 25,
       },
