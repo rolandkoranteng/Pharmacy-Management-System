@@ -60,11 +60,12 @@ cd stackly
 npm install
 ```
 
-Make sure `.env` defines your local SQLite `DATABASE_URL` for web development and Vitest (Electron manages its local SQLite file automatically in desktop user data):
+No `.env` is required. Every mode (web dev, Electron, Vitest) resolves its SQLite file at runtime in `electron/database/prisma.ts`:
 
-```env
-DATABASE_URL="file:./prisma/dev.db"
-```
+- Default: `%APPDATA%PharmaCaredatabasepharmacare.db` (Windows), shared by `npm run dev` and the desktop app.
+- Override with `PHARMACARE_DB_PATH` (a database file) or `PHARMACARE_APPDATA_DIR` (the whole data folder, which Vitest uses for an isolated temp database).
+
+Never put credentials in `.env`: the packaging scripts strip `.env*` from the installer, but secrets belong in a password manager.
 
 ### Development
 

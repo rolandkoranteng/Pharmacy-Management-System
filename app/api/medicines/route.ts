@@ -15,6 +15,7 @@ export async function GET(req: Request) {
         category: searchParams.get("category") ?? "All",
         stockStatus: searchParams.get("stockStatus") ?? "all",
         prescription: searchParams.get("prescription") ?? "all",
+        status: searchParams.get("status") ?? "active",
         page: Number(searchParams.get("page")) || 1,
         pageSize: Number(searchParams.get("pageSize")) || 25,
       },

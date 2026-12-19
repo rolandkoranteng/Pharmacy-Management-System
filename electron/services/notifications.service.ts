@@ -153,7 +153,7 @@ export class NotificationService {
     }
 
     for (const sale of partialSales) {
-      const balancePesewas = Math.max(0, sale.total - sale.amountPaid);
+      const balancePesewas = Math.max(0, sale.total - sale.amountPaid - sale.creditedAmount);
       if (balancePesewas <= 0) continue;
       const key = `pay-rec-${sale.id}`;
       const st = stateMap.get(key);

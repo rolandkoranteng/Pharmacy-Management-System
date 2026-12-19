@@ -13,6 +13,7 @@ import {
 import { usePharma } from "@/components/pharma/pharma-provider";
 import { InventoryTabs, type InventoryTabCounts } from "@/components/pharma/inventory-tabs";
 import {
+  NumberInput,
   PageHeader,
   SearchField,
   StatCard,
@@ -319,11 +320,12 @@ export default function StockAdjustmentsPage() {
             </div>
             <div>
               <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">Quantity</label>
-              <input
-                type="number"
+              <NumberInput
                 min={1}
+                integer
+                emptyValue={1}
                 value={qty}
-                onChange={(e) => setQty(Math.max(1, Number(e.target.value) || 1))}
+                onValueChange={setQty}
                 disabled={!canAdjust}
                 className={inputClass}
               />

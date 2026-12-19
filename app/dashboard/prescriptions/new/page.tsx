@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FileText, Plus, Save, Trash2 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
-import { PageHeader, inputClass, panelClass, primaryBtnClass, secondaryBtnClass, selectClass } from "@/components/pharma/ui-kit";
+import { NumberInput, PageHeader, inputClass, panelClass, primaryBtnClass, secondaryBtnClass, selectClass } from "@/components/pharma/ui-kit";
 
 export default function NewPrescriptionPage() {
   const router = useRouter();
@@ -138,13 +138,14 @@ export default function NewPrescriptionPage() {
                 </div>
                 <div className="sm:col-span-3">
                   <label className="text-[11px] text-gray-500 mb-1 block">Packs Qty</label>
-                  <input
-                    type="number"
+                  <NumberInput
                     min={1}
+                    integer
+                    emptyValue={1}
                     value={line.quantity}
-                    onChange={(e) =>
+                    onValueChange={(nextQty) =>
                       setItems((prev) =>
-                        prev.map((p, i) => (i === idx ? { ...p, quantity: Number(e.target.value) || 1 } : p))
+                        prev.map((p, i) => (i === idx ? { ...p, quantity: nextQty } : p))
                       )
                     }
                     className={inputClass}

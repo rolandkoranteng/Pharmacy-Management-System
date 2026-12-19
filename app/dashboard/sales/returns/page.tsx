@@ -15,6 +15,7 @@ import {
 import { usePharma } from "@/components/pharma/pharma-provider";
 import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import {
+  NumberInput,
   PageHeader,
   SearchField,
   StatCard,
@@ -44,6 +45,8 @@ type EligibleItem = {
   returnableQty: number;
   unitPrice: number;
   total: number;
+  /** Net value per unit actually charged (after discount and tax); the server refunds exactly this. */
+  refundUnitValue?: number;
 };
 
 type EligibleSale = {
@@ -187,7 +190,7 @@ function ReturnsContent() {
           medicineId: it.medicineId,
           medicineName: it.medicineName,
           quantity: qty,
-          refundAmount: Number((qty * it.unitPrice).toFixed(2)),
+          refundAmount: Number((qty * (it.refundUnitValue ?? it.unitPrice)).toFixed(2)),
         };
       })
       .filter((i) => i.quantity > 0);
@@ -244,10 +247,15 @@ function ReturnsContent() {
         ret = json.data;
       }
 
+      const credit = (ret as { creditApplied?: number }).creditApplied ?? 0;
+      const cash = (ret as { cashRefund?: number }).cashRefund ?? ret.totalRefund;
       setDoneMsg(
-        `Refund ${formatMoney(ret.totalRefund, cur)} processed for ${ret.receiptNo} (${
+        `Return of ${formatMoney(ret.totalRefund, cur)} processed for ${ret.receiptNo} (${
           ret.restocked ? "restocked to batch" : "written off"
-        }).`
+        }). ` +
+          (credit > 0
+            ? `${formatMoney(credit, cur)} cancelled from the customer's unpaid balance; pay out ${formatMoney(cash, cur)} in cash.`
+            : `Pay out ${formatMoney(cash, cur)} to the customer.`)
       );
       await Promise.all([loadReturnsData(), refreshFromBackend()]);
     } catch (err) {
@@ -369,15 +377,14 @@ function ReturnsContent() {
                         Max {it.returnableQty} · {formatMoney(it.unitPrice, cur)} ea
                       </p>
                     </div>
-                    <input
-                      type="number"
+                    <NumberInput
                       min={0}
                       max={it.returnableQty}
+                      integer
                       value={qty}
-                      onChange={(e) => {
-                        const nextQty = Math.min(it.returnableQty, Math.max(0, Number(e.target.value) || 0));
-                        setReturnQtyMap((prev) => ({ ...prev, [it.medicineId]: nextQty }));
-                      }}
+                      onValueChange={(nextQty) =>
+                        setReturnQtyMap((prev) => ({ ...prev, [it.medicineId]: nextQty }))
+                      }
                       className="w-16 h-8 px-2 text-xs text-center rounded-lg border border-black/10 dark:border-white/10 bg-white dark:bg-[#0f1117] text-gray-900 dark:text-slate-100"
                     />
                   </div>

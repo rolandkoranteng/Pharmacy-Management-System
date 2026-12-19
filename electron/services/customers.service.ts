@@ -362,4 +362,44 @@ export class CustomerService {
 
     return this.getById(id, actor);
   }
+
+  static async delete(id: string, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const prisma = await getPrisma();
+
+    const existing = await prisma.customer.findUnique({
+      where: { id },
+      include: {
+        _count: {
+          select: { sales: true, prescriptions: true },
+        },
+      },
+    });
+    if (!existing) throw new ServiceError("NOT_FOUND", "Customer not found.");
+
+    const { sales, prescriptions } = existing._count;
+    if (sales > 0 || prescriptions > 0) {
+      const links: string[] = [];
+      if (sales > 0) links.push(`${sales} sale(s)`);
+      if (prescriptions > 0) links.push(`${prescriptions} prescription(s)`);
+      throw new ServiceError(
+        "CUSTOMER_IN_USE",
+        `Cannot delete customer "${existing.fullName}" because they have ${links.join(" and ")} on record.`
+      );
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.customer.delete({ where: { id } });
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "DELETE_CUSTOMER",
+        entity: "Customer",
+        entityId: id,
+        details: `Deleted customer ${existing.fullName}`,
+      });
+    });
+
+    return { ok: true as const, id };
+  }
 }

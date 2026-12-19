@@ -8,6 +8,8 @@ export function registerMedicinesIpc(): void {
   registerIpc("medicines:create", (input: unknown) => MedicineService.create(input));
   registerIpc("medicines:update", (id: string, input: unknown) => MedicineService.update(id, input));
   registerIpc("medicines:archive", (id: string) => MedicineService.archive(id));
+  registerIpc("medicines:restore", (id: string) => MedicineService.restore(id));
+  registerIpc("medicines:deletePermanent", (id: string) => MedicineService.deletePermanent(id));
   registerIpc("medicines:getCategories", () => MedicineService.getCategories());
   registerIpc("medicines:getCategoriesOverview", (query?: unknown) => MedicineService.getCategoriesOverview(query));
   registerIpc("medicines:createCategory", (input: unknown) => MedicineService.createCategory(input));

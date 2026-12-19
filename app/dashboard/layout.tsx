@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -47,8 +47,35 @@ type NavGroup = {
 function DashboardShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { db, stockWatch, hydrated, currentUser, refreshStockWatch, markAllNotificationsRead, logout } =
+  const { db, stockWatch, hydrated, loadError, currentUser, refreshStockWatch, markAllNotificationsRead, logout } =
     usePharma();
+
+  // Idle sign-out: enforce Settings → "Session timeout" on this shared counter machine.
+  const logoutRef = useRef(logout);
+  useEffect(() => {
+    logoutRef.current = logout;
+  }, [logout]);
+  const sessionTimeoutMinutes = Number(db.settings.sessionTimeoutMinutes) || 0;
+  useEffect(() => {
+    if (!hydrated || !currentUser || sessionTimeoutMinutes <= 0) return;
+    let lastActivity = Date.now();
+    const markActive = () => {
+      lastActivity = Date.now();
+    };
+    const events = ["mousemove", "mousedown", "keydown", "touchstart", "wheel", "scroll"] as const;
+    events.forEach((e) => window.addEventListener(e, markActive, { passive: true }));
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastActivity >= sessionTimeoutMinutes * 60 * 1000) {
+        window.clearInterval(timer);
+        // logout clears currentUser, and the effect above then redirects to the sign-in page.
+        void logoutRef.current();
+      }
+    }, 15 * 1000);
+    return () => {
+      events.forEach((e) => window.removeEventListener(e, markActive));
+      window.clearInterval(timer);
+    };
+  }, [hydrated, currentUser, sessionTimeoutMinutes]);
 
   useEffect(() => {
     if (hydrated && !currentUser) {
@@ -297,7 +324,7 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
     .toUpperCase();
 
   const sidebarContent = (
-    <aside className="w-[240px] flex-shrink-0 flex flex-col bg-white dark:bg-[#0f1117] border-r-[0.5px] border-black/5 dark:border-white/5 h-screen sticky top-0">
+    <aside className="w-[240px] flex-shrink-0 flex flex-col bg-white dark:bg-[#0f1117] border-r-[0.5px] border-black/5 dark:border-white/5 h-screen sticky top-0 overflow-hidden">
       {/* Brand */}
       <div className="px-5 py-4 border-b-[0.5px] border-black/5 dark:border-white/5 shrink-0">
         <Link href="/dashboard" className="inline-flex" onClick={() => setSidebarOpen(false)}>
@@ -306,7 +333,7 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
       </div>
 
       {/* Expandable Nav */}
-      <nav className="flex-1 px-3 py-4 flex flex-col gap-1 overflow-y-auto">
+      <nav className="flex-1 min-h-0 px-3 py-4 flex flex-col gap-1 overflow-y-auto overscroll-contain">
         {navGroups.map((group) => {
           const isDirectActive =
             group.href === "/dashboard"
@@ -471,7 +498,7 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <div className="flex min-h-screen bg-gray-50 dark:bg-[#151b2b] font-sans">
+    <div className="flex h-screen overflow-hidden bg-gray-50 dark:bg-[#151b2b] font-sans">
       {/* Desktop sidebar */}
       <div className="hidden md:flex relative z-20 shadow-sm">{sidebarContent}</div>
 
@@ -479,7 +506,7 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
       {sidebarOpen && (
         <div className="fixed inset-0 z-50 flex md:hidden">
           <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={() => setSidebarOpen(false)} />
-          <div className="relative z-10 w-[240px] shadow-2xl h-full flex flex-col bg-white dark:bg-[#0f1117]">
+          <div className="relative z-10 w-[240px] shadow-2xl h-full flex flex-col overflow-hidden bg-white dark:bg-[#0f1117]">
             {sidebarContent}
             <button
               onClick={() => setSidebarOpen(false)}
@@ -659,6 +686,20 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
 
         {/* Scrollable main content */}
         <main className="flex-1 overflow-y-auto px-4 md:px-8 py-6 md:py-8 relative bg-gray-50/50 dark:bg-[#0b1120]">
+          {loadError && (
+            <div
+              role="alert"
+              className="mb-6 flex items-start gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div>
+                <p className="font-semibold">Some data could not be loaded from the database.</p>
+                <p className="mt-0.5 opacity-90">
+                  Figures on this screen may be incomplete. Reload the page, or restart PharmaCare if it keeps happening. ({loadError})
+                </p>
+              </div>
+            </div>
+          )}
           {children}
         </main>
       </div>

@@ -5,10 +5,13 @@ import Link from "next/link";
 import {
   AlertCircle,
   Building2,
+  CheckCircle2,
   Eye,
+  Pencil,
   Plus,
   RefreshCw,
   ShoppingBag,
+  Trash2,
   Wallet,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
@@ -54,12 +57,14 @@ type SuppliersPayload = {
 };
 
 export default function SuppliersPage() {
-  const { db, currentUser, hydrated } = usePharma();
+  const { db, currentUser, hydrated, refreshFromBackend } = usePharma();
   const canCreate = currentUser?.role === "ADMIN" || currentUser?.role === "PHARMACIST";
 
   const [payload, setPayload] = useState<SuppliersPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
+  const [statusMsg, setStatusMsg] = useState("");
 
   const [search, setSearch] = useState("");
   const [paymentTerms, setPaymentTerms] = useState("All");
@@ -103,6 +108,35 @@ export default function SuppliersPage() {
     return () => clearTimeout(t);
   }, [hydrated, currentUser, loadSuppliers]);
 
+  async function handleDelete(sup: SupplierCardRow) {
+    if (!canCreate || deletingId) return;
+    const confirmed = window.confirm(
+      `Delete supplier "${sup.name}"?\n\nSuppliers with existing purchase orders cannot be deleted. This cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    setErrorMsg("");
+    setStatusMsg("");
+    setDeletingId(sup.id);
+    try {
+      const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
+      if (api) {
+        const res = await api.suppliers.delete(sup.id);
+        if (!res.ok) throw new Error(res.error);
+      } else {
+        const res = await fetch(`/api/suppliers/${sup.id}`, { method: "DELETE" });
+        const json = await res.json();
+        if (!json.ok) throw new Error(json.error || "Failed to delete supplier.");
+      }
+      setStatusMsg(`Deleted supplier "${sup.name}".`);
+      await Promise.all([loadSuppliers(), refreshFromBackend()]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to delete supplier.");
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
   const suppliers = payload?.suppliers ?? [];
   const paymentTermsOptions = payload?.paymentTermsOptions ?? [];
   const summary = payload?.summary;
@@ -141,6 +175,13 @@ export default function SuppliersPage() {
         <div className="mb-6 rounded-xl bg-red-50 dark:bg-red-500/10 border border-red-200/70 dark:border-red-500/20 p-4 flex items-center gap-3">
           <AlertCircle className="h-5 w-5 text-red-600 dark:text-red-400 shrink-0" />
           <p className="text-sm font-medium text-red-700 dark:text-red-300">{errorMsg}</p>
+        </div>
+      )}
+
+      {statusMsg && (
+        <div className="mb-6 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/70 dark:border-emerald-500/20 p-4 flex items-center gap-3">
+          <CheckCircle2 className="h-5 w-5 text-emerald-600 shrink-0" />
+          <p className="text-sm font-medium text-gray-800 dark:text-slate-200">{statusMsg}</p>
         </div>
       )}
 
@@ -251,12 +292,35 @@ export default function SuppliersPage() {
                     </p>
                   )}
                 </div>
-                <Link
-                  href={`/dashboard/suppliers/${sup.id}`}
-                  className="inline-flex items-center gap-1 font-semibold text-indigo-600 dark:text-indigo-400 hover:underline shrink-0"
-                >
-                  <Eye className="h-3.5 w-3.5" /> Details
-                </Link>
+                <div className="inline-flex items-center gap-1 shrink-0">
+                  <Link
+                    href={`/dashboard/suppliers/${sup.id}`}
+                    className="p-1.5 rounded-lg text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/10"
+                    title="View supplier details"
+                  >
+                    <Eye className="h-4 w-4" />
+                  </Link>
+                  {canCreate && (
+                    <>
+                      <Link
+                        href={`/dashboard/suppliers/${sup.id}?edit=1`}
+                        className="p-1.5 rounded-lg text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/10"
+                        title="Edit supplier"
+                      >
+                        <Pencil className="h-4 w-4" />
+                      </Link>
+                      <button
+                        type="button"
+                        disabled={deletingId === sup.id}
+                        onClick={() => void handleDelete(sup)}
+                        className="p-1.5 rounded-lg text-gray-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 disabled:opacity-40"
+                        title="Delete supplier"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
           ))}

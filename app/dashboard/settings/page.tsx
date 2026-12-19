@@ -24,6 +24,7 @@ import { authClient } from "@/lib/auth-client";
 import type { PharmaSettings } from "@/lib/pharma-types";
 import type { DesktopUser, DesktopUserRole } from "@/types/pharma-api";
 import {
+  NumberInput,
   StatusBadge,
   inputClass,
   panelClass,
@@ -526,7 +527,7 @@ export default function SettingsPage() {
             <div className={`${panelClass} p-6 flex flex-col gap-4`}>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <Field label="Default Tax Rate (%)">
-                  <input type="number" min={0} step="0.5" value={draft.taxRate} onChange={(e) => patch("taxRate", Number(e.target.value) || 0)} className={inputClass} />
+                  <NumberInput min={0} max={100} value={draft.taxRate} onValueChange={(v) => patch("taxRate", v)} className={inputClass} />
                 </Field>
               </div>
               <Toggle
@@ -558,11 +559,13 @@ export default function SettingsPage() {
           {section === "Notification Preferences" && (
             <div className={`${panelClass} p-6 flex flex-col gap-4`}>
               <Field label="Expiry Alert Lead Time (Days)">
-                <input
-                  type="number"
+                <NumberInput
                   min={7}
+                  max={365}
+                  integer
+                  emptyValue={30}
                   value={draft.expiryAlertDays}
-                  onChange={(e) => patch("expiryAlertDays", Number(e.target.value) || 30)}
+                  onValueChange={(v) => patch("expiryAlertDays", v)}
                   className={inputClass}
                 />
               </Field>
@@ -605,12 +608,13 @@ export default function SettingsPage() {
                   />
                 </div>
                 <Field label="Backup Interval (Minutes)">
-                  <input
-                    type="number"
+                  <NumberInput
                     min={5}
                     max={1440}
+                    integer
+                    emptyValue={60}
                     value={draft.autoBackupIntervalMinutes}
-                    onChange={(e) => patch("autoBackupIntervalMinutes", Math.max(5, Number(e.target.value) || 60))}
+                    onValueChange={(v) => patch("autoBackupIntervalMinutes", v)}
                     className={inputClass}
                   />
                 </Field>
@@ -698,11 +702,13 @@ export default function SettingsPage() {
             <div className="flex flex-col gap-5">
               <div className={`${panelClass} p-6 flex flex-col gap-4`}>
                 <Field label="Session Auto-Lock Timeout (Minutes)">
-                  <input
-                    type="number"
+                  <NumberInput
                     min={5}
+                    max={1440}
+                    integer
+                    emptyValue={30}
                     value={draft.sessionTimeoutMinutes}
-                    onChange={(e) => patch("sessionTimeoutMinutes", Number(e.target.value) || 30)}
+                    onValueChange={(v) => patch("sessionTimeoutMinutes", v)}
                     className={inputClass}
                   />
                 </Field>

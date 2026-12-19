@@ -337,6 +337,7 @@ describe("PharmaCare Offline Backend Integration Suite", () => {
       token: resetReq.resetToken,
       newPassword: updatedPassword,
     });
+    adminPassword = updatedPassword;
 
     // Reusing consumed token must fail
     await expect(
@@ -1001,8 +1002,21 @@ describe("PharmaCare Offline Backend Integration Suite", () => {
     });
     expect(creditPo.paymentStatus).toBe("Pending");
 
-    // Create a partial POS sale via Mobile Money -> creates rec: receivable
+    // A balance owed needs a registered customer for every payment method, not just Cash
+    await expect(
+      SalesService.createSale({
+        customerName: "Walk-in",
+        items: [{ medicineId, quantity: 1 }],
+        discount: 0,
+        paymentMethod: "Mobile Money",
+        amountPaid: 1,
+      })
+    ).rejects.toMatchObject({ code: "INSUFFICIENT_PAYMENT" });
+
+    // Create a partial POS sale via Mobile Money for a registered customer -> creates rec: receivable
+    const creditCustomer = await CustomerService.create({ fullName: "Credit Patient", phone: "0241112222" });
     const partialSale = await SalesService.createSale({
+      customerId: creditCustomer.id,
       customerName: "Credit Patient",
       items: [{ medicineId, quantity: 2 }],
       discount: 0,
@@ -1278,7 +1292,11 @@ describe("PharmaCare Offline Backend Integration Suite", () => {
 
   it("40. Manages Units, Dosage Forms, and Payment Methods in SQLite with duplicate and in-use guards", async () => {
     const unitsOverview = await MedicineService.getMasterOptionsOverview({ kind: "unit" });
-    expect(unitsOverview.summary.totalOptions).toBeGreaterThanOrEqual(1);
+    expect(unitsOverview.summary.totalOptions).toBeGreaterThanOrEqual(18);
+    expect(unitsOverview.options.some((u) => u.name === "Piece")).toBe(true);
+    expect(unitsOverview.options.some((u) => u.name === "Bottle")).toBe(true);
+    expect(unitsOverview.options.some((u) => u.name === "Vial")).toBe(true);
+    expect(unitsOverview.masterCounts.dosageForms).toBeGreaterThanOrEqual(15);
     expect(unitsOverview.masterCounts.categories).toBeGreaterThanOrEqual(4);
 
     const payOverview = await MedicineService.getMasterOptionsOverview({ kind: "paymentMethod" });
@@ -1498,5 +1516,668 @@ describe("PharmaCare Offline Backend Integration Suite", () => {
 
     expect(returnsToday.returns.length).toBeGreaterThanOrEqual(1);
     expect(returnsPast.returns.length).toBe(0);
+  });
+
+  it("45. Allows creating and updating medicines with custom category, dosage form, and unit of measurement", async () => {
+    const firstCustom = await MedicineService.create({
+      name: "Nicotine Transdermal 14mg",
+      genericName: "Nicotine",
+      categoryName: "  Dermatology  ",
+      dosageForm: "  Patch ",
+      unit: " Box (50s) ",
+      costPrice: 25,
+      sellingPrice: 40,
+      reorderLevel: 5,
+    });
+
+    expect(firstCustom.category).toBe("Dermatology");
+    expect(firstCustom.dosageForm).toBe("Patch");
+    expect(firstCustom.unit).toBe("Box (50s)");
+
+    const categoriesAfterCreate = await MedicineService.getCategoriesOverview({});
+    const dermCats = categoriesAfterCreate.categories.filter(
+      (c) => c.name.toLowerCase() === "dermatology"
+    );
+    expect(dermCats).toHaveLength(1);
+    expect(dermCats[0].medicineCount).toBeGreaterThanOrEqual(1);
+
+    const dosageAfterCreate = await MedicineService.getMasterOptionsOverview({ kind: "dosageForm" });
+    expect(dosageAfterCreate.options.filter((o) => o.name.toLowerCase() === "patch")).toHaveLength(1);
+
+    const unitsAfterCreate = await MedicineService.getMasterOptionsOverview({ kind: "unit" });
+    expect(unitsAfterCreate.options.filter((o) => o.name.toLowerCase() === "box (50s)")).toHaveLength(1);
+
+    // Reusing the custom values with different casing reuses the canonical entries without duplicates
+    const secondCustom = await MedicineService.create({
+      name: "Lidocaine Patch 5%",
+      genericName: "Lidocaine",
+      categoryName: "dermatology",
+      dosageForm: "patch",
+      unit: "box (50s)",
+      costPrice: 30,
+      sellingPrice: 48,
+      reorderLevel: 5,
+    });
+
+    expect(secondCustom.category).toBe("Dermatology");
+    expect(secondCustom.dosageForm).toBe("Patch");
+    expect(secondCustom.unit).toBe("Box (50s)");
+
+    const categoriesAfterReuse = await MedicineService.getCategoriesOverview({});
+    expect(categoriesAfterReuse.categories.filter((c) => c.name.toLowerCase() === "dermatology")).toHaveLength(1);
+
+    // Updating a medicine with new custom category, dosage form, and unit registers those too
+    const updatedCustom = await MedicineService.update(firstCustom.id, {
+      categoryName: "Ophthalmology",
+      dosageForm: "Eye Implant",
+      unit: "Sterile Pack",
+    });
+
+    expect(updatedCustom.category).toBe("Ophthalmology");
+    expect(updatedCustom.dosageForm).toBe("Eye Implant");
+    expect(updatedCustom.unit).toBe("Sterile Pack");
+
+    const categoriesAfterUpdate = await MedicineService.getCategoriesOverview({});
+    expect(categoriesAfterUpdate.categories.some((c) => c.name === "Ophthalmology")).toBe(true);
+    const dosageAfterUpdate = await MedicineService.getMasterOptionsOverview({ kind: "dosageForm" });
+    expect(dosageAfterUpdate.options.some((o) => o.name === "Eye Implant")).toBe(true);
+    const unitsAfterUpdate = await MedicineService.getMasterOptionsOverview({ kind: "unit" });
+    expect(unitsAfterUpdate.options.some((o) => o.name === "Sterile Pack")).toBe(true);
+  });
+
+  it("46. Auto-generates unique SKUs cleanly on blank input and guards against duplicate SKU or barcode", async () => {
+    const medA = await MedicineService.create({
+      name: "Zinc Sulphate 20mg",
+      genericName: "Zinc Sulphate",
+      sku: "",
+      barcode: "8901112223334",
+      categoryName: "Vitamins & Supplements",
+      dosageForm: "Tablet",
+      unit: "Strip",
+      costPrice: 5,
+      sellingPrice: 10,
+    });
+    const medB = await MedicineService.create({
+      name: "ORS Sachet Lemon",
+      genericName: "Oral Rehydration Salts",
+      sku: "",
+      categoryName: "Gastrointestinal",
+      dosageForm: "Oral Powder",
+      unit: "Sachet",
+      costPrice: 2,
+      sellingPrice: 5,
+    });
+
+    expect(medA.sku).toMatch(/^MED-/);
+    expect(medB.sku).toMatch(/^MED-/);
+    expect(medA.sku).not.toBe(medB.sku);
+
+    await expect(
+      MedicineService.create({
+        name: "Duplicate SKU Item",
+        genericName: "Test",
+        sku: medA.sku,
+        categoryName: "Analgesics",
+        dosageForm: "Tablet",
+        unit: "Strip",
+        costPrice: 5,
+        sellingPrice: 10,
+      })
+    ).rejects.toMatchObject({ code: "DUPLICATE_SKU" });
+
+    await expect(
+      MedicineService.create({
+        name: "Duplicate Barcode Item",
+        genericName: "Test",
+        barcode: "8901112223334",
+        categoryName: "Analgesics",
+        dosageForm: "Tablet",
+        unit: "Strip",
+        costPrice: 5,
+        sellingPrice: 10,
+      })
+    ).rejects.toMatchObject({ code: "DUPLICATE_BARCODE" });
+
+    // Blank sku during update must preserve existing SKU rather than writing ""
+    const preserved = await MedicineService.update(medB.id, { sku: "", name: "ORS Sachet Orange" });
+    expect(preserved.sku).toBe(medB.sku);
+
+    await expect(MedicineService.update(medB.id, { sku: medA.sku })).rejects.toMatchObject({
+      code: "DUPLICATE_SKU",
+    });
+
+    // Archived medicine SKU still triggers clear DUPLICATE_SKU guidance
+    await MedicineService.archive(medA.id);
+    await expect(
+      MedicineService.create({
+        name: "Reuse Archived SKU",
+        genericName: "Test",
+        sku: medA.sku,
+        categoryName: "Analgesics",
+        dosageForm: "Tablet",
+        unit: "Strip",
+        costPrice: 5,
+        sellingPrice: 10,
+      })
+    ).rejects.toMatchObject({ code: "DUPLICATE_SKU" });
+  });
+
+  it("47. Filters archived medicines, restores them, and permanently deletes unused medicines to free SKUs", async () => {
+    const tempMed = await MedicineService.create({
+      name: "Temporary Sample Item",
+      genericName: "Sample",
+      sku: "MED-TEMP-9001",
+      categoryName: "Analgesics",
+      dosageForm: "Tablet",
+      unit: "Strip",
+      costPrice: 4,
+      sellingPrice: 8,
+      initialBatch: {
+        batchNumber: "TMP-B1",
+        quantity: 12,
+        expiryDate: "2028-06-01",
+      },
+    });
+
+    await MedicineService.archive(tempMed.id);
+
+    const archivedCat = await MedicineService.getCatalog({ status: "archived", search: "MED-TEMP-9001" });
+    expect(archivedCat.medicines.some((m) => m.id === tempMed.id && m.isActive === false)).toBe(true);
+    expect(archivedCat.summary.archivedMedicines).toBeGreaterThanOrEqual(1);
+
+    await MedicineService.restore(tempMed.id);
+    const activeCat = await MedicineService.getCatalog({ status: "active", search: "MED-TEMP-9001" });
+    expect(activeCat.medicines.some((m) => m.id === tempMed.id && m.isActive === true)).toBe(true);
+
+    // Permanent deletion removes unused medicine + batches/movements and frees its SKU
+    const deleted = await MedicineService.deletePermanent(tempMed.id);
+    expect(deleted).toEqual({ ok: true, id: tempMed.id });
+
+    const recreatedWithFreedSku = await MedicineService.create({
+      name: "Replacement Item Using Freed SKU",
+      genericName: "Replacement",
+      sku: "MED-TEMP-9001",
+      categoryName: "Analgesics",
+      dosageForm: "Tablet",
+      unit: "Strip",
+      costPrice: 6,
+      sellingPrice: 12,
+    });
+    expect(recreatedWithFreedSku.sku).toBe("MED-TEMP-9001");
+
+    // Medicine with historical sales/purchases/prescriptions must be protected from hard delete
+    await expect(MedicineService.deletePermanent(medicineId)).rejects.toMatchObject({
+      code: "MEDICINE_IN_USE",
+    });
+  });
+
+  it("48. Stores and serves offline medicine images in SQLite across catalog, details, POS, updates, and removal", async () => {
+    const sampleDataUrl =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const updatedDataUrl =
+      "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+
+    const created = await MedicineService.create({
+      name: "Photo Med Cough Syrup",
+      genericName: "Dextromethorphan",
+      categoryName: "Respiratory",
+      dosageForm: "Syrup",
+      unit: "Bottle",
+      costPrice: 12,
+      sellingPrice: 20,
+      imageUrl: sampleDataUrl,
+    });
+
+    expect(created.imageUrl).toBe(sampleDataUrl);
+
+    const catalog = await MedicineService.getCatalog({ search: "Photo Med Cough Syrup" });
+    expect(catalog.medicines.find((m) => m.id === created.id)?.imageUrl).toBe(sampleDataUrl);
+
+    const pos = await SalesService.getPosCatalog();
+    expect(pos.medicines.find((m) => m.id === created.id)?.imageUrl).toBe(sampleDataUrl);
+
+    const updated = await MedicineService.update(created.id, { imageUrl: updatedDataUrl });
+    expect(updated.imageUrl).toBe(updatedDataUrl);
+
+    const cleared = await MedicineService.update(created.id, { imageUrl: "" });
+    expect(cleared.imageUrl).toBe("");
+
+    await expect(
+      MedicineService.create({
+        name: "Invalid Image Med",
+        genericName: "Test",
+        categoryName: "Analgesics",
+        dosageForm: "Tablet",
+        unit: "Strip",
+        costPrice: 5,
+        sellingPrice: 10,
+        imageUrl: "https://example.com/not-offline.png",
+      })
+    ).rejects.toThrow(/valid image file/i);
+  });
+
+  it("49. Updates and safely deletes customers and suppliers with in-use guards", async () => {
+    const tempCustomer = await CustomerService.create({
+      fullName: "Temporary Patient",
+      phone: "0200-000-001",
+      allergies: "None known",
+    });
+    const updatedCustomer = await CustomerService.update(tempCustomer.id, {
+      fullName: "Temporary Patient Updated",
+      allergies: "Sulfa",
+      notes: "Verified edit",
+    });
+    expect(updatedCustomer.fullName).toBe("Temporary Patient Updated");
+    expect(updatedCustomer.allergies).toBe("Sulfa");
+
+    const deletedCustomer = await CustomerService.delete(tempCustomer.id);
+    expect(deletedCustomer).toEqual({ ok: true, id: tempCustomer.id });
+    await expect(CustomerService.getById(tempCustomer.id)).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    // Customer linked to sales or prescriptions cannot be deleted
+    const custCatalog = await CustomerService.getCatalog({});
+    const linkedCustomer = custCatalog.customers.find((c) => c.ordersCount > 0 || c.prescriptionsCount > 0);
+    expect(linkedCustomer).toBeDefined();
+    await expect(CustomerService.delete(linkedCustomer!.id)).rejects.toMatchObject({
+      code: "CUSTOMER_IN_USE",
+    });
+
+    const tempSupplier = await SupplierService.create({
+      name: "Temp Pharma Wholesaler",
+      contactPerson: "Kwaku Mensah",
+      phone: "0240-111-222",
+      paymentTerms: "Cash on Delivery",
+    });
+    const updatedSupplier = await SupplierService.update(tempSupplier.id, {
+      name: "Temp Pharma Wholesaler Ltd",
+      paymentTerms: "Net 15 Days",
+    });
+    expect(updatedSupplier.name).toBe("Temp Pharma Wholesaler Ltd");
+    expect(updatedSupplier.paymentTerms).toBe("Net 15 Days");
+
+    const deletedSupplier = await SupplierService.delete(tempSupplier.id);
+    expect(deletedSupplier).toEqual({ ok: true, id: tempSupplier.id });
+    await expect(SupplierService.getById(tempSupplier.id)).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    // Supplier with existing purchase orders cannot be deleted
+    await expect(SupplierService.delete(supplierId)).rejects.toMatchObject({
+      code: "SUPPLIER_IN_USE",
+    });
+  });
+
+  it("50. Supports partial Cash credit sales for registered customers while enforcing Walk-in & Settings guards", async () => {
+    await SettingsService.update({ allowPartialPayments: true });
+
+    const creditCust = await CustomerService.create({
+      fullName: "Kofi Credit Tester",
+      phone: "0551-904-332",
+    });
+
+    // Registered customer Cash partial payment creates a Partial sale and Customer Receivable
+    const partialCashSale = await SalesService.createSale({
+      customerId: creditCust.id,
+      customerName: creditCust.fullName,
+      items: [{ medicineId, quantity: 2 }],
+      discount: 0,
+      paymentMethod: "Cash",
+      amountPaid: 20,
+    });
+    expect(partialCashSale.status).toBe("Partial");
+    expect(partialCashSale.amountPaid).toBe(20);
+    expect(partialCashSale.change).toBe(0);
+    expect(partialCashSale.total).toBeGreaterThan(20);
+
+    const receivables = await ExpenseService.getAccountingOverview({ status: "Outstanding" });
+    expect(receivables.entries.some((e) => e.id === `rec:${partialCashSale.id}`)).toBe(true);
+
+    // Walk-in Cash underpayment must still be blocked
+    await expect(
+      SalesService.createSale({
+        customerId: null,
+        customerName: "Walk-in Customer",
+        items: [{ medicineId, quantity: 1 }],
+        discount: 0,
+        paymentMethod: "Cash",
+        amountPaid: 5,
+      })
+    ).rejects.toMatchObject({ code: "INSUFFICIENT_PAYMENT" });
+
+    // When allowPartialPayments is disabled in Settings, even registered customer partial sales are blocked
+    await SettingsService.update({ allowPartialPayments: false });
+    await expect(
+      SalesService.createSale({
+        customerId: creditCust.id,
+        customerName: creditCust.fullName,
+        items: [{ medicineId, quantity: 1 }],
+        discount: 0,
+        paymentMethod: "Cash",
+        amountPaid: 5,
+      })
+    ).rejects.toMatchObject({ code: "INSUFFICIENT_PAYMENT" });
+
+    // Cleanly settle & restore setting
+    await ExpenseService.settleEntry(`rec:${partialCashSale.id}`, { paymentMethod: "Cash" });
+    await SettingsService.update({ allowPartialPayments: true });
+  });
+
+  it("51. Sets opening account balances and transfers funds without distorting Profit & Loss", async () => {
+    const before = await ExpenseService.getAccountingOverview({});
+    const cashBefore = before.paymentBreakdown.find((c) => c.method === "Cash")!.netSettled;
+    const bankBefore = before.paymentBreakdown.find((c) => c.method === "Bank Transfer")!.netSettled;
+    const profitBefore = before.profitLoss.netOperatingProfit;
+    const otherIncomeBefore = before.profitLoss.otherIncome;
+    const totalIncomeBefore = before.summary.totalIncome;
+    const totalExpBefore = before.summary.totalExpenses;
+
+    await ExpenseService.setOpeningBalances({
+      balances: [
+        { paymentMethod: "Cash", amount: 500 },
+        { paymentMethod: "Bank Transfer", amount: 10000 },
+      ],
+      note: "Existing branch float",
+    });
+
+    // Updating opening balance replaces rather than duplicates
+    await ExpenseService.setOpeningBalances({
+      balances: [
+        { paymentMethod: "Cash", amount: 600 },
+        { paymentMethod: "Bank Transfer", amount: 10000 },
+      ],
+      note: "Updated branch float",
+    });
+
+    const afterOpen = await ExpenseService.getAccountingOverview({});
+    const cashOpen = afterOpen.paymentBreakdown.find((c) => c.method === "Cash")!;
+    const bankOpen = afterOpen.paymentBreakdown.find((c) => c.method === "Bank Transfer")!;
+
+    expect(cashOpen.openingBalance).toBe(600);
+    expect(cashOpen.netSettled).toBeCloseTo(cashBefore + 600, 2);
+    expect(bankOpen.openingBalance).toBe(10000);
+    expect(bankOpen.netSettled).toBeCloseTo(bankBefore + 10000, 2);
+    expect(afterOpen.profitLoss.otherIncome).toBe(otherIncomeBefore);
+    expect(afterOpen.profitLoss.netOperatingProfit).toBe(profitBefore);
+    expect(afterOpen.summary.totalIncome).toBe(totalIncomeBefore);
+
+    // Transfer 250 from Cash to Bank Transfer
+    const xfer = await ExpenseService.transferFunds({
+      fromMethod: "Cash",
+      toMethod: "Bank Transfer",
+      amount: 250,
+      note: "Cash till deposit",
+    });
+
+    const afterTransfer = await ExpenseService.getAccountingOverview({});
+    const cashAfter = afterTransfer.paymentBreakdown.find((c) => c.method === "Cash")!;
+    const bankAfter = afterTransfer.paymentBreakdown.find((c) => c.method === "Bank Transfer")!;
+
+    expect(cashAfter.netSettled).toBeCloseTo(cashOpen.netSettled - 250, 2);
+    expect(bankAfter.netSettled).toBeCloseTo(bankOpen.netSettled + 250, 2);
+    expect(afterTransfer.summary.totalAccountBalance).toBeCloseTo(afterOpen.summary.totalAccountBalance, 2);
+    expect(afterTransfer.profitLoss.netOperatingProfit).toBe(profitBefore);
+    expect(afterTransfer.summary.totalExpenses).toBe(totalExpBefore);
+
+    // Paired transfer outflow cannot be partially deleted
+    await expect(ExpenseService.deleteExpense(`exp:${xfer.outflowId}`)).rejects.toMatchObject({
+      code: "IMMUTABLE_ENTRY",
+    });
+  });
+  // ---------------------------------------------------------------------------------------------
+  // Regression tests for the December 2026 review fixes (money, stock, prescriptions, auth, backup)
+  // ---------------------------------------------------------------------------------------------
+
+  async function regressionSetup(label: string, opts: { requiresPrescription?: boolean; qty?: number } = {}) {
+    const admin = await AuthenticationService.login({ username: "admin", password: adminPassword });
+    const med = await MedicineService.create(
+      {
+        name: `Regression ${label}`,
+        genericName: `Generic ${label}`,
+        categoryName: "Antibiotics",
+        dosageForm: "Tablet",
+        costPrice: 5,
+        sellingPrice: 10,
+        requiresPrescription: opts.requiresPrescription ?? false,
+        initialBatch: { batchNumber: `REG-${label}`, quantity: opts.qty ?? 100, expiryDate: "2030-01-01" },
+      },
+      admin
+    );
+    return { admin, med };
+  }
+
+  async function stockOf(medId: string): Promise<number> {
+    const prisma = await getPrisma();
+    const batches = await prisma.medicineBatch.findMany({ where: { medicineId: medId } });
+    return batches.reduce((s, b) => s + b.quantity, 0);
+  }
+
+  it("52. Blocks cashiers from selling prescription-only medicines and from large or invalid discounts", async () => {
+    const { admin, med } = await regressionSetup("RX52", { requiresPrescription: true });
+    const otc = (await regressionSetup("OTC52")).med;
+    const cashier = await AuthenticationService.createUser(
+      { fullName: "Regression Cashier", username: "regcashier52", password: "Password123", role: "CASHIER" },
+      admin
+    );
+
+    await expect(
+      SalesService.createSale(
+        { customerName: "Walk-in", items: [{ medicineId: med.id, quantity: 1 }], discount: 0, paymentMethod: "Cash", amountPaid: 10 },
+        cashier
+      )
+    ).rejects.toMatchObject({ code: "PRESCRIPTION_REQUIRED" });
+
+    // Cashier discount cap (10%) on a 100.00 cart: 10 allowed, 10.01 refused
+    const ok = await SalesService.createSale(
+      { customerName: "Walk-in", items: [{ medicineId: otc.id, quantity: 10 }], discount: 10, paymentMethod: "Cash", amountPaid: 90 },
+      cashier
+    );
+    expect(ok.total).toBe(90);
+    await expect(
+      SalesService.createSale(
+        { customerName: "Walk-in", items: [{ medicineId: otc.id, quantity: 10 }], discount: 10.01, paymentMethod: "Cash", amountPaid: 100 },
+        cashier
+      )
+    ).rejects.toMatchObject({ code: "DISCOUNT_NOT_ALLOWED" });
+
+    // Nobody can discount more than the subtotal
+    await expect(
+      SalesService.createSale(
+        { customerName: "Walk-in", items: [{ medicineId: otc.id, quantity: 1 }], discount: 50, paymentMethod: "Cash", amountPaid: 0 },
+        admin
+      )
+    ).rejects.toMatchObject({ code: "INVALID_DISCOUNT" });
+
+    // A pharmacist/admin may sell it on professional judgement, and it is audit-logged
+    const sale = await SalesService.createSale(
+      { customerName: "Walk-in", items: [{ medicineId: med.id, quantity: 1 }], discount: 0, paymentMethod: "Cash", amountPaid: 10 },
+      admin
+    );
+    const prisma = await getPrisma();
+    const audit = await prisma.auditLog.findFirst({ where: { action: "RX_ONLY_WITHOUT_PRESCRIPTION", entityId: sale.id } });
+    expect(audit).not.toBeNull();
+  });
+
+  it("53. Computes refunds on the server (discount and tax apportioned) and credits unpaid balances first", async () => {
+    const { admin, med } = await regressionSetup("RET53");
+    await SettingsService.update({ taxRate: 10 }, admin);
+    try {
+      // 10 x 10.00 = 100.00, discount 20 -> 80.00, tax 10% -> 88.00 total: each unit is worth 8.80
+      const customer = await CustomerService.create({ fullName: "Return Customer", phone: "0249990053" }, admin);
+      const paid = await SalesService.createSale(
+        { customerId: customer.id, customerName: "Return Customer", items: [{ medicineId: med.id, quantity: 10 }], discount: 20, paymentMethod: "Cash", amountPaid: 88 },
+        admin
+      );
+      expect(paid.total).toBe(88);
+      // Client asks for 88 back for one unit: server ignores it and refunds the unit's value
+      const ret1 = await SalesService.processReturn(
+        { saleId: paid.id, items: [{ medicineId: med.id, medicineName: med.name, quantity: 1, refundAmount: 88 }], reason: "Damaged", restock: true },
+        admin
+      );
+      expect(ret1.totalRefund).toBe(8.8);
+      expect(ret1.cashRefund).toBe(8.8);
+      // Returning the remaining 9 gives back exactly what is left, with no rounding drift
+      const ret2 = await SalesService.processReturn(
+        { saleId: paid.id, items: [{ medicineId: med.id, medicineName: med.name, quantity: 9 }], reason: "Recall", restock: true },
+        admin
+      );
+      expect(Number((ret1.totalRefund + ret2.totalRefund).toFixed(2))).toBe(88);
+      expect((await SalesService.getById(paid.id, admin)).status).toBe("Returned");
+
+      // Part-paid credit sale: 88.00 total, 30.00 paid, 58.00 owed. Returning 5 units (44.00) only
+      // cancels debt; no cash goes back.
+      const credit = await SalesService.createSale(
+        { customerId: customer.id, customerName: "Return Customer", items: [{ medicineId: med.id, quantity: 10 }], discount: 20, paymentMethod: "Mobile Money", amountPaid: 30 },
+        admin
+      );
+      expect(credit.status).toBe("Partial");
+      const ret3 = await SalesService.processReturn(
+        { saleId: credit.id, items: [{ medicineId: med.id, medicineName: med.name, quantity: 5 }], reason: "Changed mind", restock: true },
+        admin
+      );
+      expect(ret3.totalRefund).toBe(44);
+      expect(ret3.creditApplied).toBe(44);
+      expect(ret3.cashRefund).toBe(0);
+      const ledger = await ExpenseService.getAccountingLedger(admin);
+      expect(ledger.find((e) => e.id === `rec:${credit.id}`)?.amount).toBe(14); // 58 - 44
+      expect(ledger.some((e) => e.category === "Sales Refunds" && e.description.includes(credit.receiptNo))).toBe(false);
+
+      // Returning the other 5 (44.00): 14.00 clears the rest of the debt, 30.00 goes back in cash
+      const ret4 = await SalesService.processReturn(
+        { saleId: credit.id, items: [{ medicineId: med.id, medicineName: med.name, quantity: 5 }], reason: "Changed mind", restock: true },
+        admin
+      );
+      expect(ret4.creditApplied).toBe(14);
+      expect(ret4.cashRefund).toBe(30);
+      const after = await ExpenseService.getAccountingLedger(admin);
+      expect(after.some((e) => e.id === `rec:${credit.id}`)).toBe(false);
+    } finally {
+      await SettingsService.update({ taxRate: 0 }, admin);
+    }
+  });
+
+  it("54. Dispenses prescriptions with tax charged in full, atomically, and only once under double-clicks", async () => {
+    const { admin, med } = await regressionSetup("RX54", { requiresPrescription: true });
+    await SettingsService.update({ taxRate: 3 }, admin);
+    try {
+      const rx = await PrescriptionService.create(
+        { customerName: "Walk-in Patient", prescriberName: "Dr. Mensah", items: [{ medicineId: med.id, dosage: "1x3", quantity: 2 }] },
+        admin
+      );
+      const sale = await PrescriptionService.dispense(rx.id, "Cash", admin);
+      expect(sale.total).toBe(20.6);
+      expect(sale.status).toBe("Completed");
+      expect((await PrescriptionService.getById(rx.id, admin)).status).toBe("Dispensed");
+      await expect(PrescriptionService.dispense(rx.id, "Cash", admin)).rejects.toMatchObject({ code: "ALREADY_DISPENSED" });
+    } finally {
+      await SettingsService.update({ taxRate: 0 }, admin);
+    }
+
+    const rx2 = await PrescriptionService.create(
+      { customerName: "Double Click", prescriberName: "Dr. Owusu", items: [{ medicineId: med.id, dosage: "1x3", quantity: 3 }] },
+      admin
+    );
+    const before = await stockOf(med.id);
+    const results = await Promise.allSettled([
+      PrescriptionService.dispense(rx2.id, "Cash", admin),
+      PrescriptionService.dispense(rx2.id, "Cash", admin),
+    ]);
+    expect(results.some((r) => r.status === "fulfilled")).toBe(true);
+    const prisma = await getPrisma();
+    expect(await prisma.sale.count({ where: { prescriptionId: rx2.id } })).toBe(1);
+    expect(before - (await stockOf(med.id))).toBe(3);
+  });
+
+  it("55. Records deposits on part-paid sales and purchases as Paid, with only the balance Outstanding", async () => {
+    const { admin, med } = await regressionSetup("PAY55");
+    const customer = await CustomerService.create({ fullName: "Deposit Customer", phone: "0249990055" }, admin);
+    const sale = await SalesService.createSale(
+      { customerId: customer.id, customerName: "Deposit Customer", items: [{ medicineId: med.id, quantity: 10 }], discount: 0, paymentMethod: "Mobile Money", amountPaid: 30 },
+      admin
+    );
+    const supplier = await SupplierService.create({ name: "Deposit Supplier", contactPerson: "Ama", phone: "0300000055" }, admin);
+    const po = await PurchaseService.create(
+      { supplierId: supplier.id, items: [{ medicineId: med.id, orderedQty: 10, unitCost: 10 }], paidAmount: 40, paymentMethod: "Cash" },
+      admin
+    );
+    const ledger = await ExpenseService.getAccountingLedger(admin);
+    const saleRows = ledger.filter((e) => e.referenceId === sale.id);
+    expect(saleRows.find((e) => e.category === "POS Sales")).toMatchObject({ amount: 30, status: "Paid" });
+    expect(saleRows.find((e) => e.category === "Customer Receivable")).toMatchObject({ amount: 70, status: "Outstanding" });
+    const poRows = ledger.filter((e) => e.referenceId === po.id);
+    expect(poRows.find((e) => e.category === "Stock Purchases")).toMatchObject({ amount: 40, status: "Paid" });
+    expect(poRows.find((e) => e.category === "Supplier Payable")).toMatchObject({ amount: 60, status: "Outstanding" });
+  });
+
+  it("56. Validates received stock: no expired or invalid dates, no silent expiry rewrites, duplicate PO lines", async () => {
+    const { admin, med } = await regressionSetup("RCV56");
+    const supplier = await SupplierService.create({ name: "Receiving Supplier", contactPerson: "Kojo", phone: "0300000056" }, admin);
+    const po = await PurchaseService.create(
+      {
+        supplierId: supplier.id,
+        items: [
+          { medicineId: med.id, orderedQty: 5, unitCost: 4 },
+          { medicineId: med.id, orderedQty: 5, unitCost: 4 },
+        ],
+        paidAmount: 0,
+      },
+      admin
+    );
+    const receive = (batchNumber: string, expiryDate: string, qty = 1) =>
+      PurchaseService.receiveStock({ purchaseId: po.id, receivedItems: [{ medicineId: med.id, qty, batchNumber, expiryDate }] }, admin);
+
+    await expect(receive("OLD56", "2020-01-01")).rejects.toMatchObject({ code: "EXPIRED_ON_RECEIPT" });
+    await expect(receive("BAD56", "not-a-date")).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    // The opening batch REG-RCV56 exists with expiry 2030-01-01: a different expiry must be refused
+    await expect(receive("REG-RCV56", "2031-06-30")).rejects.toMatchObject({ code: "BATCH_EXPIRY_MISMATCH" });
+
+    // Receiving all 10 units fills both duplicate lines and completes the order
+    const before = await stockOf(med.id);
+    const received = await receive("NEW56", "2031-06-30", 10);
+    expect(received.status).toBe("Received");
+    expect(received.receivedUnits).toBe(10);
+    expect((await stockOf(med.id)) - before).toBe(10);
+  });
+
+  it("57. Locks an account after repeated failed sign-ins; browser sign-ins never replace the desktop session", async () => {
+    const admin = await AuthenticationService.login({ username: "admin", password: adminPassword });
+    await AuthenticationService.createUser(
+      { fullName: "Lockout User", username: "lockout57", password: "Password123", role: "PHARMACIST" },
+      admin
+    );
+    for (let i = 0; i < 5; i++) {
+      await expect(AuthenticationService.login({ username: "lockout57", password: "wrong-password" })).rejects.toMatchObject({
+        code: "INVALID_CREDENTIALS",
+      });
+    }
+    // Even the right password is refused while locked
+    await expect(AuthenticationService.login({ username: "lockout57", password: "Password123" })).rejects.toMatchObject({
+      code: "ACCOUNT_LOCKED",
+    });
+
+    // A web (HTTP) login must not change the desktop app's current session
+    expect(AuthenticationService.getSession()?.username).toBe("admin");
+    await AuthenticationService.createUser(
+      { fullName: "Web User", username: "webuser57", password: "Password123", role: "CASHIER" },
+      admin
+    );
+    const web = await AuthenticationService.login({ username: "webuser57", password: "Password123" }, { desktop: false });
+    expect(web.sessionToken).toBeTruthy();
+    expect(AuthenticationService.getSession()?.username).toBe("admin");
+  });
+
+  it("58. Prunes old automatic backups but never manual ones", async () => {
+    const admin = await AuthenticationService.login({ username: "admin", password: adminPassword });
+    const dir = path.join(tempRoot, "prune-test");
+    fs.mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 60; i++) {
+      const stamp = new Date(Date.UTC(2025, 0, 1, 0, i)).toISOString().replace(/[:.]/g, "-");
+      fs.writeFileSync(path.join(dir, `pharmacare-auto-${stamp}.db`), "old");
+    }
+    fs.writeFileSync(path.join(dir, "pharmacare-backup-2025-01-01T00-00-00-000Z.db"), "manual");
+    await BackupService.createBackup(dir, true);
+    const files = fs.readdirSync(dir);
+    expect(files.filter((f) => f.startsWith("pharmacare-auto-")).length).toBe(48);
+    expect(files).toContain("pharmacare-backup-2025-01-01T00-00-00-000Z.db");
+    // The newest (just created) auto backup survives
+    const backups = await BackupService.listBackups(dir, admin);
+    expect(backups.some((b) => b.fileName.startsWith("pharmacare-auto-2026") || b.fileName.startsWith(`pharmacare-auto-${new Date().getFullYear()}`))).toBe(true);
   });
 });

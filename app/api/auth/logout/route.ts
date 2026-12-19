@@ -8,7 +8,8 @@ export async function POST() {
     await ensureDbReady();
     const store = await cookies();
     const token = store.get(SESSION_COOKIE_NAME)?.value;
-    await AuthenticationService.logout(token);
+    // Only revoke this browser's own session; never fall through to the desktop app's session.
+    if (token) await AuthenticationService.logout(token);
     const res = NextResponse.json({ ok: true, data: { ok: true } });
     clearSessionCookie(res);
     return res;

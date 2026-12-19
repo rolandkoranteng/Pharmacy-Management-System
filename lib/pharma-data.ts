@@ -482,3 +482,39 @@ export const initialPharmaData: PharmaDatabase = {
     backupDirectory: "",
   },
 };
+
+/**
+ * Empty starting state for the live app. The UI starts from this (never from the demo data above) so that
+ * if the backend cannot be reached, staff see empty lists and an error — not fake stock or customers.
+ */
+export const emptyPharmaData: PharmaDatabase = {
+  medicines: [],
+  batches: [],
+  movements: [],
+  sales: [],
+  returns: [],
+  purchases: [],
+  customers: [],
+  suppliers: [],
+  prescriptions: [],
+  accounting: [],
+  categories: [],
+  dosageForms: [],
+  units: [],
+  paymentMethods: [],
+  notifications: [],
+  activityLogs: [],
+  settings: {
+    ...initialPharmaData.settings,
+    pharmacyName: "PharmaCare Pharmacy",
+    branchName: "",
+    licenseNumber: "",
+    phone: "",
+    email: "",
+    address: "",
+    ownerName: "",
+    ownerEmail: "",
+    ownerPhone: "",
+    ownerRole: "",
+  },
+};

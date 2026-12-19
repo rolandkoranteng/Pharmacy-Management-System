@@ -57,8 +57,28 @@ function splitSqlStatements(sql: string): string[] {
   return statements;
 }
 
+let initializedDbPath: string | null = null;
+let initInFlight: Promise<{ dbPath: string; appliedMigrations: string[] }> | null = null;
+
+export async function ensureDatabaseInitialized(): Promise<void> {
+  const dbPath = resolveDatabasePath();
+  if (initializedDbPath === dbPath) return;
+  if (!initInFlight) {
+    initInFlight = initializeDatabase()
+      .then((res) => {
+        initializedDbPath = res.dbPath;
+        return res;
+      })
+      .finally(() => {
+        initInFlight = null;
+      });
+  }
+  await initInFlight;
+}
+
 export async function initializeDatabase(): Promise<{ dbPath: string; appliedMigrations: string[] }> {
   const dbPath = resolveDatabasePath();
+  initializedDbPath = dbPath;
   ensureDirectory(path.dirname(dbPath));
   ensureDirectory(resolveDefaultBackupDir());
 
@@ -177,6 +197,7 @@ export async function initializeDatabase(): Promise<{ dbPath: string; appliedMig
         { name: "Antihistamines", description: "Allergy and sinus relief" },
         { name: "Respiratory", description: "Cough syrups and bronchodilators" },
         { name: "Vitamins & Supplements", description: "Multivitamins and immune boosters" },
+        { name: "Medical Supplies", description: "Bandages, syringes, diagnostics, and consumables" },
       ],
     });
   }
@@ -187,18 +208,45 @@ export async function initializeDatabase(): Promise<{ dbPath: string; appliedMig
       data: [
         { kind: "dosageForm", name: "Tablet", description: "Oral compressed tablets" },
         { kind: "dosageForm", name: "Capsule", description: "Hard or soft gelatin capsules" },
-        { kind: "dosageForm", name: "Syrup", description: "Liquid oral suspensions and syrups" },
-        { kind: "dosageForm", name: "Injection", description: "Sterile vials and ampoules" },
-        { kind: "dosageForm", name: "Cream / Ointment", description: "Topical dermatological preparations" },
+        { kind: "dosageForm", name: "Syrup", description: "Oral liquid syrups" },
+        { kind: "dosageForm", name: "Suspension", description: "Reconstitutable or liquid oral suspensions" },
+        { kind: "dosageForm", name: "Injection", description: "Sterile injectable vials and ampoules" },
+        { kind: "dosageForm", name: "Cream", description: "Topical medicated creams" },
+        { kind: "dosageForm", name: "Ointment", description: "Oil-based topical ointments" },
+        { kind: "dosageForm", name: "Gel", description: "Topical medicated gels" },
+        { kind: "dosageForm", name: "Lotion", description: "Liquid topical emulsions and washes" },
+        { kind: "dosageForm", name: "Eye Drops", description: "Ophthalmic dropper preparations" },
+        { kind: "dosageForm", name: "Ear Drops", description: "Otic dropper preparations" },
+        { kind: "dosageForm", name: "Nasal Spray", description: "Metered nasal spray preparations" },
+        { kind: "dosageForm", name: "Inhaler (MDI / DPI)", description: "Metered-dose and dry-powder inhalers" },
+        { kind: "dosageForm", name: "Spray", description: "Topical or throat spray preparations" },
+        { kind: "dosageForm", name: "Suppository", description: "Rectal suppositories" },
+        { kind: "dosageForm", name: "Pessary", description: "Vaginal pessaries" },
+        { kind: "dosageForm", name: "Oral Powder", description: "Oral rehydration salts and soluble powders" },
+        { kind: "dosageForm", name: "Solution", description: "Oral, antiseptic, or nebulizer solutions" },
+        { kind: "dosageForm", name: "Lozenge", description: "Medicated throat lozenges" },
         { kind: "dosageForm", name: "Effervescent", description: "Dissolvable oral tablets" },
-        { kind: "unit", name: "Strip (10s)", description: "Blister strip of 10 units" },
-        { kind: "unit", name: "Strip (14s)", description: "Blister strip of 14 units" },
-        { kind: "unit", name: "Strip (30s)", description: "Monthly blister pack of 30 units" },
-        { kind: "unit", name: "Box (20s)", description: "Retail box of 20 units" },
-        { kind: "unit", name: "Pack (6s)", description: "Treatment course pack of 6" },
-        { kind: "unit", name: "Pack (3s)", description: "3-day pack" },
-        { kind: "unit", name: "Bottle (100ml)", description: "100ml amber glass or PET bottle" },
-        { kind: "unit", name: "Tube (20s)", description: "Effervescent tube of 20 tablets" },
+        { kind: "dosageForm", name: "Patch", description: "Transdermal medicated patches" },
+        { kind: "dosageForm", name: "N/A (Non-Drug)", description: "Medical devices, consumables, and sundries" },
+        { kind: "unit", name: "Piece", description: "Individual single item, device, or dose" },
+        { kind: "unit", name: "Tablet", description: "Individual loose tablet" },
+        { kind: "unit", name: "Capsule", description: "Individual loose capsule" },
+        { kind: "unit", name: "Strip", description: "Blister strip of tablets or capsules" },
+        { kind: "unit", name: "Strip (10s)", description: "Standard blister strip of 10 units" },
+        { kind: "unit", name: "Pack", description: "Retail treatment pack or multi-pack" },
+        { kind: "unit", name: "Box", description: "Retail or bulk dispensing box" },
+        { kind: "unit", name: "Bottle", description: "Oral liquid, syrup, or tablet bottle" },
+        { kind: "unit", name: "Dropper Bottle", description: "Eye, ear, or nasal dropper bottle" },
+        { kind: "unit", name: "Tube", description: "Topical cream, gel, or ointment tube" },
+        { kind: "unit", name: "Jar", description: "Ointment or bulk tablet jar" },
+        { kind: "unit", name: "Sachet", description: "Single-dose powder or oral granules sachet" },
+        { kind: "unit", name: "Vial", description: "Sterile injectable or multi-dose vial" },
+        { kind: "unit", name: "Ampoule", description: "Single-dose glass injectable ampoule" },
+        { kind: "unit", name: "Canister", description: "Metered-dose inhaler canister" },
+        { kind: "unit", name: "Syringe", description: "Pre-filled or disposable syringe" },
+        { kind: "unit", name: "Pair", description: "Paired item (e.g. examination gloves)" },
+        { kind: "unit", name: "Roll", description: "Bandage, gauze, or adhesive plaster roll" },
+        { kind: "unit", name: "Kit", description: "Complete diagnostic or treatment kit" },
         { kind: "paymentMethod", name: "Cash", description: "Physical cash at POS counter" },
         { kind: "paymentMethod", name: "Mobile Money", description: "MTN MoMo, Telecel Cash, AT Money" },
         { kind: "paymentMethod", name: "Card", description: "Visa / Mastercard POS terminal" },

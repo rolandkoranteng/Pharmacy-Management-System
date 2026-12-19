@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
-import { initialPharmaData } from "@/lib/pharma-data";
+import { emptyPharmaData } from "@/lib/pharma-data";
 import type {
   AccountingEntry,
   Customer,
@@ -18,7 +18,8 @@ import type {
 import type { DesktopUser } from "@/types/pharma-api";
 import { authClient } from "@/lib/auth-client";
 
-const STORAGE_KEY = "pharmacare.db.v1";
+/** Legacy prototype key: the app used to mirror the whole database (incl. patient data) here. Now cleared. */
+const LEGACY_STORAGE_KEY = "pharmacare.db.v1";
 
 export type ExpiryStatus = "expired" | "expiring" | "healthy";
 
@@ -103,6 +104,8 @@ type PharmaContextValue = {
   db: PharmaDatabase;
   stockWatch: StockWatchSummary;
   hydrated: boolean;
+  /** Set when the initial load from the database failed; the UI shows a banner instead of stale/fake data. */
+  loadError: string | null;
   isDesktop: boolean;
   currentUser: DesktopUser | null;
   refreshFromBackend: () => Promise<void>;
@@ -164,12 +167,9 @@ type PharmaContextValue = {
 
 const PharmaContext = createContext<PharmaContextValue | null>(null);
 
-function makeId(prefix: string) {
-  return `${prefix}-${Math.random().toString(36).slice(2, 8)}-${Date.now().toString(36).slice(-4)}`;
-}
-
 export function PharmaProvider({ children }: { children: React.ReactNode }) {
-  const [db, setDb] = useState<PharmaDatabase>(initialPharmaData);
+  const [db, setDb] = useState<PharmaDatabase>(emptyPharmaData);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [stockWatch, setStockWatch] = useState<StockWatchSummary>(INITIAL_STOCK_WATCH);
   const [hydrated, setHydrated] = useState(false);
   const [isDesktop, setIsDesktop] = useState(false);
@@ -544,29 +544,28 @@ export function PharmaProvider({ children }: { children: React.ReactNode }) {
     if (api) {
       setIsDesktop(true);
       refreshFromBackend()
-        .catch(() => {})
+        .then(() => setLoadError(null))
+        .catch((err) => setLoadError(err instanceof Error ? err.message : "Could not load data from the database."))
         .finally(() => setHydrated(true));
       return;
     }
 
+    try {
+      window.localStorage.removeItem(LEGACY_STORAGE_KEY);
+    } catch {
+      // storage unavailable
+    }
     (async () => {
-      await refreshFromBackend().catch(() => {});
+      await refreshFromBackend()
+        .then(() => setLoadError(null))
+        .catch((err) => setLoadError(err instanceof Error ? err.message : "Could not load data from the server."));
       setHydrated(true);
     })();
   }, [refreshFromBackend]);
 
   const persist = (updater: (prev: PharmaDatabase) => PharmaDatabase) => {
-    setDb((prev) => {
-      const next = updater(prev);
-      if (typeof window !== "undefined" && !window.pharmaAPI) {
-        try {
-          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // Ignore storage quota issues
-        }
-      }
-      return next;
-    });
+    // In-memory only: SQLite is the source of truth, so nothing (e.g. patient allergies) is copied to localStorage.
+    setDb((prev) => updater(prev));
   };
 
   const value = useMemo<PharmaContextValue>(() => {
@@ -587,113 +586,23 @@ export function PharmaProvider({ children }: { children: React.ReactNode }) {
         return created;
       }
 
-      const nowIso = new Date().toISOString();
-      const receiptNo = `RCP-2026-${String(143 + db.sales.length).padStart(4, "0")}`;
-      const saleId = makeId("sal");
-      let subtotal = 0;
-
-      const nextBatches = [...db.batches];
-      const newMovements: PharmaDatabase["movements"] = [];
-      const saleItems: Sale["items"] = [];
-
-      for (const item of payload.items) {
-        const med = db.medicines.find((m) => m.id === item.medicineId);
-        if (!med) continue;
-        let remaining = item.quantity;
-        let chosenBatchId = "";
-        const medBatches = nextBatches
-          .filter((b) => b.medicineId === item.medicineId && b.quantity > 0)
-          .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
-
-        for (const batch of medBatches) {
-          if (remaining <= 0) break;
-          if (!chosenBatchId) chosenBatchId = batch.id;
-          const take = Math.min(batch.quantity, remaining);
-          batch.quantity -= take;
-          remaining -= take;
-          newMovements.push({
-            id: makeId("mov"),
-            medicineId: med.id,
-            medicineName: med.name,
-            batchNumber: batch.batchNumber,
-            type: payload.prescriptionId ? "dispense" : "sale",
-            quantityChange: -take,
-            reason: `POS Sale ${receiptNo}`,
-            date: nowIso,
-            referenceId: saleId,
-          });
-        }
-
-        const lineTotal = med.sellingPrice * item.quantity;
-        subtotal += lineTotal;
-        saleItems.push({
-          medicineId: med.id,
-          medicineName: med.name,
-          batchId: chosenBatchId,
-          quantity: item.quantity,
-          unitPrice: med.sellingPrice,
-          total: lineTotal,
-        });
-      }
-
-      const tax = Number(((subtotal - payload.discount) * (db.settings.taxRate / 100)).toFixed(2));
-      const total = Math.max(0, Number((subtotal - payload.discount + tax).toFixed(2)));
-      const sale: Sale = {
-        id: saleId,
-        receiptNo,
-        date: nowIso,
-        customerId: payload.customerId,
-        customerName: payload.customerName,
-        items: saleItems,
-        subtotal,
-        discount: payload.discount,
-        tax,
-        total,
-        paymentMethod: payload.paymentMethod,
-        amountPaid: payload.amountPaid,
-        status: payload.amountPaid >= total ? "Completed" : "Partial",
-        prescriptionId: payload.prescriptionId,
-      };
-
-      persist((prev) => ({
-        ...prev,
-        batches: nextBatches,
-        movements: [...newMovements, ...prev.movements],
-        sales: [sale, ...prev.sales],
-        accounting: [
-          {
-            id: makeId("acc"),
-            date: nowIso.slice(0, 10),
-            type: "income",
-            category: "POS Sales",
-            description: `Counter sale ${receiptNo} (${payload.customerName})`,
-            amount: payload.amountPaid,
-            paymentMethod: payload.paymentMethod,
-            referenceId: saleId,
-            status: payload.amountPaid >= total ? "Paid" : "Outstanding",
-          },
-          ...prev.accounting,
-        ],
-        activityLogs: [
-          {
-            id: makeId("act"),
-            category: "sales",
-            title: `POS Sale ${receiptNo} completed`,
-            detail: `Sold ${saleItems.length} item(s) to ${payload.customerName} (${prev.settings.currency} ${total.toFixed(2)})`,
-            timestamp: nowIso.slice(0, 16).replace("T", " "),
-            actor: prev.settings.ownerName,
-          },
-          ...prev.activityLogs,
-        ],
-      }));
-
-      return sale;
+      // Browser mode: always go through the server so the sale is really saved (no in-memory fakes).
+      const res = await fetch("/api/sales/pos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!json?.ok) throw new Error(json?.error || "Failed to save sale.");
+      await refreshFromBackend();
+      return json.data as Sale;
     };
 
     return {
       db,
       stockWatch,
       hydrated,
+      loadError,
       isDesktop,
       currentUser,
       refreshFromBackend,
@@ -714,79 +623,16 @@ export function PharmaProvider({ children }: { children: React.ReactNode }) {
           return ret;
         }
 
-        const sale = db.sales.find((s) => s.id === payload.saleId);
-        if (!sale) return null;
-        const nowIso = new Date().toISOString();
-        const totalRefund = payload.items.reduce((s, i) => s + i.refundAmount, 0);
-        const ret: SaleReturn = {
-          id: makeId("ret"),
-          saleId: sale.id,
-          receiptNo: sale.receiptNo,
-          date: nowIso,
-          customerName: sale.customerName,
-          items: payload.items,
-          totalRefund,
-          reason: payload.reason,
-          restocked: payload.restock,
-        };
-
-        persist((prev) => {
-          const nextBatches = prev.batches.map((b) => ({ ...b }));
-          const nextMovements = [...prev.movements];
-          if (payload.restock) {
-            for (const item of payload.items) {
-              const targetBatch = nextBatches.find((b) => b.medicineId === item.medicineId);
-              if (targetBatch) {
-                targetBatch.quantity += item.quantity;
-                nextMovements.unshift({
-                  id: makeId("mov"),
-                  medicineId: item.medicineId,
-                  medicineName: item.medicineName,
-                  batchNumber: targetBatch.batchNumber,
-                  type: "return",
-                  quantityChange: item.quantity,
-                  reason: `Return on ${sale.receiptNo}`,
-                  date: nowIso,
-                  referenceId: ret.id,
-                });
-              }
-            }
-          }
-          return {
-            ...prev,
-            batches: nextBatches,
-            movements: nextMovements,
-            returns: [ret, ...prev.returns],
-            sales: prev.sales.map((s) => (s.id === sale.id ? { ...s, status: "Returned" } : s)),
-            accounting: [
-              {
-                id: makeId("acc"),
-                date: nowIso.slice(0, 10),
-                type: "expense",
-                category: "Sales Refunds",
-                description: `Refund for ${sale.receiptNo}: ${payload.reason}`,
-                amount: totalRefund,
-                paymentMethod: sale.paymentMethod,
-                referenceId: ret.id,
-                status: "Paid",
-              },
-              ...prev.accounting,
-            ],
-            activityLogs: [
-              {
-                id: makeId("act"),
-                category: "sales",
-                title: `Return processed for ${sale.receiptNo}`,
-                detail: `Refunded ${prev.settings.currency} ${totalRefund.toFixed(2)} (${payload.reason})`,
-                timestamp: nowIso.slice(0, 16).replace("T", " "),
-                actor: prev.settings.ownerName,
-              },
-              ...prev.activityLogs,
-            ],
-          };
+        // Browser mode: always go through the server so the return is really saved (no in-memory fakes).
+        const res = await fetch("/api/sales/returns", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
         });
-
-        return ret;
+        const json = await res.json();
+        if (!json?.ok) throw new Error(json?.error || "Failed to process return.");
+        await refreshFromBackend();
+        return json.data as SaleReturn;
       },
 
       addMedicine: async (med, initialBatch) => {
@@ -1198,10 +1044,10 @@ export function PharmaProvider({ children }: { children: React.ReactNode }) {
       },
 
       resetDatabase: () => {
-        persist(() => initialPharmaData);
+        persist(() => emptyPharmaData);
       },
     };
-  }, [db, stockWatch, hydrated, isDesktop, currentUser, refreshFromBackend, refreshStockWatch]);
+  }, [db, stockWatch, hydrated, loadError, isDesktop, currentUser, refreshFromBackend, refreshStockWatch]);
 
   return <PharmaContext.Provider value={value}>{children}</PharmaContext.Provider>;
 }

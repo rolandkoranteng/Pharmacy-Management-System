@@ -12,6 +12,16 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Build outputs (compiled CommonJS, packaged app) — lint the TypeScript sources instead.
+    "dist-electron/**",
+    "release/**",
+    // One-off style codemod scripts at the repo root (not part of the app).
+    "barely-visible-borders.js",
+    "darkmode.js",
+    "revert.js",
+    "soften.js",
+    "soften-borders.js",
+    "thin-borders.js",
   ]),
 ]);
 

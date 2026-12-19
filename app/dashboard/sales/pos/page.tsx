@@ -13,10 +13,12 @@ import {
   User,
   CreditCard,
   AlertCircle,
+  Pill,
   RefreshCw,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
 import {
+  NumberInput,
   PageHeader,
   SearchField,
   StatusBadge,
@@ -41,6 +43,7 @@ type PosMedicine = {
   sellingPrice: number;
   reorderLevel: number;
   requiresPrescription: boolean;
+  imageUrl?: string;
   totalStock: number;
   sellableStock: number;
   expiredStock: number;
@@ -55,6 +58,7 @@ type PosCatalog = {
   settings: {
     currency: string;
     taxRate: number;
+    allowPartialPayments?: boolean;
   };
 };
 
@@ -137,6 +141,7 @@ export default function PosPage() {
   const paymentMethods = catalog?.paymentMethods ?? [];
   const cur = catalog?.settings.currency ?? "GH₵";
   const taxRate = catalog?.settings.taxRate ?? 0;
+  const allowPartialPayments = catalog?.settings.allowPartialPayments ?? true;
 
   const filteredMeds = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -213,6 +218,8 @@ export default function PosPage() {
   const tax = Number((Math.max(0, subtotal - discount) * (taxRate / 100)).toFixed(2));
   const total = Math.max(0, Number((subtotal - discount + tax).toFixed(2)));
   const paidNum = amountTendered === "" ? total : Math.max(0, Number(amountTendered) || 0);
+  const isPartialAmount = total > 0 && paidNum < total;
+  const remainingBalanceDue = isPartialAmount ? Number((total - paidNum).toFixed(2)) : 0;
   const changeDue = paymentMethod === "Cash" ? Math.max(0, Number((paidNum - total).toFixed(2))) : 0;
 
   async function handleCheckout() {
@@ -378,11 +385,24 @@ export default function PosPage() {
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2 mb-1.5">
-                      <div>
-                        <p className="text-sm font-semibold text-gray-900 dark:text-slate-100">{med.name}</p>
-                        <p className="text-xs text-gray-500 dark:text-slate-400">
-                          {med.genericName} · {med.unit}
-                        </p>
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <div className="h-10 w-10 rounded-lg border-[0.5px] border-black/10 dark:border-white/10 bg-white dark:bg-[#0f1117] overflow-hidden flex items-center justify-center shrink-0">
+                          {med.imageUrl ? (
+                            <img
+                              src={med.imageUrl}
+                              alt={med.name}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <Pill className="h-4 w-4 text-gray-400" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-gray-900 dark:text-slate-100">{med.name}</p>
+                          <p className="text-xs text-gray-500 dark:text-slate-400">
+                            {med.genericName} · {med.unit}
+                          </p>
+                        </div>
                       </div>
                       <span className="text-sm font-bold text-indigo-600 dark:text-indigo-400 shrink-0">
                         {formatMoney(med.sellingPrice, cur)}
@@ -452,6 +472,13 @@ export default function PosPage() {
                       key={line.medicineId}
                       className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-gray-50 dark:bg-[#151b2b]"
                     >
+                      {med.imageUrl && (
+                        <img
+                          src={med.imageUrl}
+                          alt={med.name}
+                          className="h-8 w-8 rounded-lg object-cover border-[0.5px] border-black/10 dark:border-white/10 shrink-0"
+                        />
+                      )}
                       <div className="min-w-0 flex-1">
                         <p className="text-xs font-semibold text-gray-900 dark:text-slate-100 truncate">{med.name}</p>
                         <p className="text-[11px] text-gray-500 dark:text-slate-400">
@@ -497,11 +524,11 @@ export default function PosPage() {
                 <label className="text-[11px] font-medium text-gray-500 dark:text-slate-400 mb-1 block">
                   Discount ({cur})
                 </label>
-                <input
-                  type="number"
+                <NumberInput
                   min={0}
                   value={discount}
-                  onChange={(e) => setDiscount(Math.max(0, Number(e.target.value) || 0))}
+                  onValueChange={setDiscount}
+                  placeholder="0.00"
                   className={inputClass}
                 />
               </div>
@@ -534,6 +561,7 @@ export default function PosPage() {
                 type="number"
                 min={0}
                 step="0.01"
+                onWheel={(e) => e.currentTarget.blur()}
                 placeholder={total.toFixed(2)}
                 value={amountTendered}
                 onChange={(e) => setAmountTendered(e.target.value)}
@@ -560,10 +588,25 @@ export default function PosPage() {
                 <span>Total Due</span>
                 <span>{formatMoney(total, cur)}</span>
               </div>
-              {paymentMethod === "Cash" && (
+              {paymentMethod === "Cash" && !isPartialAmount && (
                 <div className="flex justify-between text-emerald-600 dark:text-emerald-400 font-semibold">
                   <span>Change Due</span>
                   <span>{formatMoney(changeDue, cur)}</span>
+                </div>
+              )}
+              {isPartialAmount && (
+                <div
+                  className={`mt-1 rounded-lg px-2.5 py-2 text-[11px] font-medium ${
+                    !allowPartialPayments || (paymentMethod === "Cash" && customerId === "walk-in")
+                      ? "bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-500/20"
+                      : "bg-indigo-50 dark:bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-500/20"
+                  }`}
+                >
+                  {!allowPartialPayments
+                    ? "Partial credit payments are disabled in Settings. Enter full amount due."
+                    : paymentMethod === "Cash" && customerId === "walk-in"
+                      ? "Walk-in Cash sales require full payment. Select a registered customer to record a partial credit sale."
+                      : `Partial Credit Sale · Paid now: ${formatMoney(paidNum, cur)} · Receivable balance: ${formatMoney(remainingBalanceDue, cur)}`}
                 </div>
               )}
             </div>

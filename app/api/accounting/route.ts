@@ -33,7 +33,12 @@ export async function POST(req: Request) {
     const user = await getRequestSessionUser();
     if (!user) throw new ServiceError("UNAUTHORIZED", "Authentication required.");
     const body = await req.json();
-    const data = await ExpenseService.create(body, user);
+    const data =
+      body?.action === "opening-balances"
+        ? await ExpenseService.setOpeningBalances(body, user)
+        : body?.action === "transfer"
+          ? await ExpenseService.transferFunds(body, user)
+          : await ExpenseService.create(body, user);
     return NextResponse.json({ ok: true, data });
   } catch (err) {
     return handleAuthError(err);

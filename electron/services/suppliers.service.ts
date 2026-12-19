@@ -315,4 +315,40 @@ export class SupplierService {
 
     return this.getById(id, actor);
   }
+
+  static async delete(id: string, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const prisma = await getPrisma();
+
+    const existing = await prisma.supplier.findUnique({
+      where: { id },
+      include: {
+        _count: {
+          select: { purchases: true },
+        },
+      },
+    });
+    if (!existing) throw new ServiceError("NOT_FOUND", "Supplier not found.");
+
+    if (existing._count.purchases > 0) {
+      throw new ServiceError(
+        "SUPPLIER_IN_USE",
+        `Cannot delete supplier "${existing.name}" because it has ${existing._count.purchases} purchase order(s) on record.`
+      );
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.supplier.delete({ where: { id } });
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "DELETE_SUPPLIER",
+        entity: "Supplier",
+        entityId: id,
+        details: `Deleted supplier ${existing.name}`,
+      });
+    });
+
+    return { ok: true as const, id };
+  }
 }

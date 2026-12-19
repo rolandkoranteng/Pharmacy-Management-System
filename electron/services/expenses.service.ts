@@ -45,6 +45,36 @@ const SettleEntryOptionsSchema = z.object({
 
 export type SettleEntryOptions = z.infer<typeof SettleEntryOptionsSchema>;
 
+const OPENING_BALANCE_CATEGORY = "Opening Balance";
+const ACCOUNT_TRANSFER_CATEGORY = "Account Transfer";
+
+function isNonOperatingCategory(category: string): boolean {
+  return category === OPENING_BALANCE_CATEGORY || category === ACCOUNT_TRANSFER_CATEGORY;
+}
+
+const SetOpeningBalancesSchema = z.object({
+  balances: z
+    .array(
+      z.object({
+        paymentMethod: z.string().trim().min(1),
+        amount: z.number().nonnegative("Opening balance cannot be negative"),
+      })
+    )
+    .min(1),
+  note: z.string().trim().max(200).optional(),
+});
+
+const TransferFundsSchema = z
+  .object({
+    fromMethod: z.string().trim().min(1, "Select source account"),
+    toMethod: z.string().trim().min(1, "Select destination account"),
+    amount: z.number().positive("Transfer amount must be greater than zero"),
+    note: z.string().trim().max(200).optional(),
+  })
+  .refine((v) => v.fromMethod !== v.toMethod, {
+    message: "Source and destination accounts must be different.",
+  });
+
 function isSessionUserArg(val: unknown): val is SessionUser {
   return (
     typeof val === "object" &&
@@ -207,7 +237,7 @@ export class ExpenseService {
     }
 
     for (const s of unpaidSales) {
-      const balancePesewas = Math.max(0, s.total - s.amountPaid);
+      const balancePesewas = Math.max(0, s.total - s.amountPaid - s.creditedAmount);
       if (balancePesewas <= 0) continue;
       entries.push({
         id: `rec:${s.id}`,
@@ -290,8 +320,9 @@ export class ExpenseService {
       )
     ).sort();
 
-    const incomeEntries = periodEntries.filter((e) => e.type === "income");
-    const expenseEntries = periodEntries.filter((e) => e.type === "expense");
+    const operatingPeriodEntries = periodEntries.filter((e) => !isNonOperatingCategory(e.category));
+    const incomeEntries = operatingPeriodEntries.filter((e) => e.type === "income");
+    const expenseEntries = operatingPeriodEntries.filter((e) => e.type === "expense");
     const outstandingEntries = periodEntries.filter((e) => e.status === "Outstanding");
 
     const totalIncome = Number(incomeEntries.reduce((s, e) => s + e.amount, 0).toFixed(2));
@@ -311,7 +342,7 @@ export class ExpenseService {
     const receivableOutstanding = Number(
       outstandingEntries.filter((e) => e.id.startsWith("rec:")).reduce((s, e) => s + e.amount, 0).toFixed(2)
     );
-    const settledCount = periodEntries.filter((e) => e.status === "Paid").length;
+    const settledCount = operatingPeriodEntries.filter((e) => e.status === "Paid").length;
 
     const basePaymentMethods = Array.from(
       new Set([
@@ -334,11 +365,21 @@ export class ExpenseService {
       ])
     ).sort();
 
+    const cumulativeEntries = q.dateTo
+      ? cleanEntries.filter((e) => e.date <= q.dateTo)
+      : cleanEntries;
+
     const paymentBreakdown = basePaymentMethods.map((method) => {
-      const methodRows = periodEntries.filter((e) => e.paymentMethod === method);
+      const methodRows = cumulativeEntries.filter((e) => e.paymentMethod === method);
+      const openingBalance = Number(
+        methodRows
+          .filter((e) => e.type === "income" && e.status === "Paid" && e.category === OPENING_BALANCE_CATEGORY)
+          .reduce((s, e) => s + e.amount, 0)
+          .toFixed(2)
+      );
       const collectedInflow = Number(
         methodRows
-          .filter((e) => e.type === "income" && e.status === "Paid")
+          .filter((e) => e.type === "income" && e.status === "Paid" && e.category !== OPENING_BALANCE_CATEGORY)
           .reduce((s, e) => s + e.amount, 0)
           .toFixed(2)
       );
@@ -356,13 +397,17 @@ export class ExpenseService {
       );
       return {
         method,
+        openingBalance,
         collectedInflow,
         settledOutflow,
         outstandingAmount,
-        netSettled: Number((collectedInflow - settledOutflow).toFixed(2)),
+        netSettled: Number((openingBalance + collectedInflow - settledOutflow).toFixed(2)),
         transactionCount: methodRows.length,
       };
     });
+    const totalAccountBalance = Number(
+      paymentBreakdown.reduce((s, ch) => s + ch.netSettled, 0).toFixed(2)
+    );
 
     // Accrual Profit & Loss Statement metrics from SQLite
     const grossSalesPesewas = periodSales.reduce((s, x) => s + x.subtotal, 0);
@@ -407,7 +452,11 @@ export class ExpenseService {
     const cogs = fromPesewas(netCogsPesewas);
 
     const otherIncomeEntries = periodEntries.filter(
-      (e) => e.type === "income" && e.id.startsWith("pay:") && e.category !== "POS Sales"
+      (e) =>
+        e.type === "income" &&
+        e.id.startsWith("pay:") &&
+        e.category !== "POS Sales" &&
+        !isNonOperatingCategory(e.category)
     );
     const otherIncome = Number(otherIncomeEntries.reduce((s, e) => s + e.amount, 0).toFixed(2));
     const netSalesRevenue = Number((grossSales - salesDiscounts - salesReturns).toFixed(2));
@@ -418,7 +467,7 @@ export class ExpenseService {
 
     const opExMap = new Map<string, { amount: number; count: number }>();
     for (const e of periodEntries) {
-      if (e.id.startsWith("exp:") && e.category !== "Sales Refunds") {
+      if (e.id.startsWith("exp:") && e.category !== "Sales Refunds" && !isNonOperatingCategory(e.category)) {
         const curr = opExMap.get(e.category) ?? { amount: 0, count: 0 };
         curr.amount = Number((curr.amount + e.amount).toFixed(2));
         curr.count += 1;
@@ -479,6 +528,7 @@ export class ExpenseService {
         settledCount,
         paidIncome,
         paidExpenses,
+        totalAccountBalance,
       },
       profitLoss: {
         dateFrom: q.dateFrom,
@@ -645,10 +695,10 @@ export class ExpenseService {
         const saleId = compositeId.slice(4);
         const sale = await tx.sale.findUnique({ where: { id: saleId } });
         if (!sale) throw new ServiceError("NOT_FOUND", "Customer receivable not found.");
-        const balancePesewas = Math.max(0, sale.total - sale.amountPaid);
+        const balancePesewas = Math.max(0, sale.total - sale.amountPaid - sale.creditedAmount);
         settledPesewas = resolveSettlePesewas(balancePesewas, options.amount, "customer receivable");
         const newAmountPaid = sale.amountPaid + settledPesewas;
-        remainingPesewas = Math.max(0, sale.total - newAmountPaid);
+        remainingPesewas = Math.max(0, sale.total - newAmountPaid - sale.creditedAmount);
         finalStatus = remainingPesewas === 0 ? "Paid" : "Partial";
         methodUsed = options.paymentMethod || sale.paymentMethod || "Cash";
 
@@ -719,6 +769,12 @@ export class ExpenseService {
         "Sales refund ledger records are linked to processed returns and cannot be deleted."
       );
     }
+    if (existing.category === ACCOUNT_TRANSFER_CATEGORY) {
+      throw new ServiceError(
+        "IMMUTABLE_ENTRY",
+        "Account transfer entries are paired movements across accounts and cannot be partially deleted."
+      );
+    }
 
     await prisma.$transaction(async (tx) => {
       await tx.expense.delete({ where: { id } });
@@ -733,5 +789,118 @@ export class ExpenseService {
     });
 
     return { ok: true as const, id: compositeId };
+  }
+
+  static async setOpeningBalances(rawInput: unknown, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const input = SetOpeningBalancesSchema.parse(rawInput);
+    const prisma = await getPrisma();
+    const noteSuffix = input.note?.trim() || "Initial account balance";
+
+    await prisma.$transaction(async (tx) => {
+      const existingOpeningRows = await tx.payment.findMany({
+        where: {
+          saleId: null,
+          purchaseId: null,
+          reference: { startsWith: `[${OPENING_BALANCE_CATEGORY}]` },
+        },
+      });
+
+      const summaryParts: string[] = [];
+
+      for (const item of input.balances) {
+        const amountPesewas = toPesewas(item.amount);
+        const refText = `[${OPENING_BALANCE_CATEGORY}] ${noteSuffix}`;
+        const matching = existingOpeningRows.filter((r) => r.paymentMethod === item.paymentMethod);
+
+        if (amountPesewas <= 0) {
+          if (matching.length > 0) {
+            await tx.payment.deleteMany({
+              where: { id: { in: matching.map((m) => m.id) } },
+            });
+            summaryParts.push(`${item.paymentMethod}: 0`);
+          }
+          continue;
+        }
+
+        if (matching.length > 0) {
+          const [primary, ...extras] = matching;
+          await tx.payment.update({
+            where: { id: primary.id },
+            data: { amount: amountPesewas, reference: refText, status: "Paid" },
+          });
+          if (extras.length > 0) {
+            await tx.payment.deleteMany({
+              where: { id: { in: extras.map((e) => e.id) } },
+            });
+          }
+        } else {
+          await tx.payment.create({
+            data: {
+              amount: amountPesewas,
+              paymentMethod: item.paymentMethod,
+              reference: refText,
+              status: "Paid",
+            },
+          });
+        }
+        summaryParts.push(`${item.paymentMethod}: ${fromPesewas(amountPesewas)}`);
+      }
+
+      if (summaryParts.length > 0) {
+        await recordAudit(tx, {
+          userId: actor.id,
+          actorName: actor.fullName,
+          action: "SET_OPENING_BALANCE",
+          entity: "Accounting",
+          entityId: "opening-balances",
+          details: `Updated opening balances (${summaryParts.join(", ")})`,
+        });
+      }
+    });
+
+    return { ok: true as const };
+  }
+
+  static async transferFunds(rawInput: unknown, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const input = TransferFundsSchema.parse(rawInput);
+    const prisma = await getPrisma();
+    const amountPesewas = toPesewas(input.amount);
+    const desc = input.note?.trim()
+      ? `Transfer from ${input.fromMethod} to ${input.toMethod} — ${input.note.trim()}`
+      : `Transfer from ${input.fromMethod} to ${input.toMethod}`;
+
+    const created = await prisma.$transaction(async (tx) => {
+      const outflow = await tx.expense.create({
+        data: {
+          title: `Transfer to ${input.toMethod}`,
+          category: ACCOUNT_TRANSFER_CATEGORY,
+          amount: amountPesewas,
+          description: desc,
+          paymentMethod: input.fromMethod,
+          status: "Paid",
+        },
+      });
+      const inflow = await tx.payment.create({
+        data: {
+          amount: amountPesewas,
+          paymentMethod: input.toMethod,
+          reference: `[${ACCOUNT_TRANSFER_CATEGORY}] ${desc}`,
+          status: "Paid",
+        },
+      });
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "ACCOUNT_TRANSFER",
+        entity: "Accounting",
+        entityId: inflow.id,
+        details: `${desc} (${fromPesewas(amountPesewas)})`,
+      });
+      return { outflowId: outflow.id, inflowId: inflow.id };
+    });
+
+    return { ok: true as const, ...created };
   }
 }

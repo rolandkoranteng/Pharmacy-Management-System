@@ -5,10 +5,13 @@ import Link from "next/link";
 import {
   AlertCircle,
   AlertTriangle,
+  CheckCircle2,
   Eye,
+  Pencil,
   Plus,
   RefreshCw,
   Repeat,
+  Trash2,
   Users,
   Wallet,
 } from "lucide-react";
@@ -64,10 +67,13 @@ type CustomersPayload = {
 const PAGE_SIZE = 25;
 
 export default function CustomersPage() {
-  const { db, currentUser, hydrated } = usePharma();
+  const { db, currentUser, hydrated, refreshFromBackend } = usePharma();
+  const canDelete = currentUser?.role === "ADMIN" || currentUser?.role === "PHARMACIST";
   const [payload, setPayload] = useState<CustomersPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
+  const [statusMsg, setStatusMsg] = useState("");
 
   const [query, setQuery] = useState("");
   const [allergyFilter, setAllergyFilter] = useState<"all" | "with-allergies" | "no-allergies">("all");
@@ -124,6 +130,35 @@ export default function CustomersPage() {
     return () => clearTimeout(t);
   }, [hydrated, currentUser, loadCustomers]);
 
+  async function handleDelete(c: CustomerRow) {
+    if (!canDelete || deletingId) return;
+    const confirmed = window.confirm(
+      `Delete customer "${c.name}" (${c.phone})?\n\nCustomers with existing sales or prescriptions cannot be deleted. This cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    setErrorMsg("");
+    setStatusMsg("");
+    setDeletingId(c.id);
+    try {
+      const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
+      if (api) {
+        const res = await api.customers.delete(c.id);
+        if (!res.ok) throw new Error(res.error);
+      } else {
+        const res = await fetch(`/api/customers/${c.id}`, { method: "DELETE" });
+        const json = await res.json();
+        if (!json.ok) throw new Error(json.error || "Failed to delete customer.");
+      }
+      setStatusMsg(`Deleted customer "${c.name}".`);
+      await Promise.all([loadCustomers(), refreshFromBackend()]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to delete customer.");
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
   const customers = payload?.customers ?? [];
   const summary = payload?.summary;
   const pagination = payload?.pagination;
@@ -163,6 +198,13 @@ export default function CustomersPage() {
         <div className="mb-6 rounded-xl bg-red-50 dark:bg-red-500/10 border border-red-200/70 dark:border-red-500/20 p-4 flex items-center gap-3">
           <AlertCircle className="h-5 w-5 text-red-600 dark:text-red-400 shrink-0" />
           <p className="text-sm font-medium text-red-700 dark:text-red-300">{errorMsg}</p>
+        </div>
+      )}
+
+      {statusMsg && (
+        <div className="mb-6 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/70 dark:border-emerald-500/20 p-4 flex items-center gap-3">
+          <CheckCircle2 className="h-5 w-5 text-emerald-600 shrink-0" />
+          <p className="text-sm font-medium text-gray-800 dark:text-slate-200">{statusMsg}</p>
         </div>
       )}
 
@@ -300,12 +342,33 @@ export default function CustomersPage() {
                       {formatMoney(c.totalSpend, cur)}
                     </td>
                     <td className="p-3.5 pr-5 text-right">
-                      <Link
-                        href={`/dashboard/customers/${c.id}`}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
-                      >
-                        <Eye className="h-3.5 w-3.5" /> Details
-                      </Link>
+                      <div className="inline-flex items-center gap-1 justify-end">
+                        <Link
+                          href={`/dashboard/customers/${c.id}`}
+                          className="p-1.5 rounded-lg text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/10"
+                          title="View customer details"
+                        >
+                          <Eye className="h-4 w-4" />
+                        </Link>
+                        <Link
+                          href={`/dashboard/customers/${c.id}?edit=1`}
+                          className="p-1.5 rounded-lg text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/10"
+                          title="Edit customer"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </Link>
+                        {canDelete && (
+                          <button
+                            type="button"
+                            disabled={deletingId === c.id}
+                            onClick={() => void handleDelete(c)}
+                            className="p-1.5 rounded-lg text-gray-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 disabled:opacity-40"
+                            title="Delete customer"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))

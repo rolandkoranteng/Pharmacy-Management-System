@@ -1,13 +1,14 @@
 import { z } from "zod";
+import { ensureDatabaseInitialized } from "../database/initialize";
 import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
-import { fromPesewas, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
+import { fromPesewas, parseDateInput, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
 
 const MedicineCreateSchema = z.object({
   name: z.string().trim().min(1),
   genericName: z.string().trim().min(1),
   brandName: z.string().trim().optional().default(""),
-  sku: z.string().trim().min(1).optional(),
+  sku: z.string().trim().optional(),
   categoryId: z.string().trim().optional(),
   categoryName: z.string().trim().optional(),
   description: z.string().optional().default(""),
@@ -20,6 +21,14 @@ const MedicineCreateSchema = z.object({
   reorderLevel: z.number().int().nonnegative().default(20),
   requiresPrescription: z.boolean().default(false),
   manufacturer: z.string().optional().default(""),
+  imageUrl: z
+    .string()
+    .trim()
+    .max(2_000_000, "Medicine image is too large (max ~1.5 MB).")
+    .optional()
+    .refine((val) => !val || val.startsWith("data:image/"), {
+      message: "Medicine image must be a valid image file.",
+    }),
   initialBatch: z
     .object({
       batchNumber: z.string().trim().min(1),
@@ -37,6 +46,7 @@ const MedicinesCatalogQuerySchema = z.object({
   category: z.string().optional().default("All"),
   stockStatus: z.enum(["all", "in-stock", "low-stock", "out-of-stock"]).optional().default("all"),
   prescription: z.enum(["all", "rx", "otc"]).optional().default("all"),
+  status: z.enum(["active", "archived", "all"]).optional().default("active"),
   page: z.number().int().min(1).optional().default(1),
   pageSize: z.number().int().min(1).max(100).optional().default(25),
 });
@@ -60,9 +70,11 @@ function mapCatalogMedicine(
     requiresPrescription: boolean;
     manufacturer: string;
     description: string;
+    isActive: boolean;
     batches: Array<{ quantity: number; expiryDate: Date }>;
   },
-  now: Date
+  now: Date,
+  imageUrl = ""
 ) {
   const totalStock = m.batches.reduce((s, b) => s + Math.max(0, b.quantity), 0);
   const sellableBatches = m.batches.filter((b) => b.quantity > 0 && b.expiryDate > now);
@@ -86,6 +98,8 @@ function mapCatalogMedicine(
     requiresPrescription: m.requiresPrescription,
     manufacturer: m.manufacturer,
     description: m.description,
+    imageUrl,
+    isActive: m.isActive,
     totalStock,
     sellableStock,
     expiredStock,
@@ -95,16 +109,77 @@ function mapCatalogMedicine(
 }
 
 export class MedicineService {
+  private static imageColumnEnsured = false;
+
+  static async ensureImageColumn(
+    prisma: Pick<Awaited<ReturnType<typeof getPrisma>>, "$queryRawUnsafe" | "$executeRawUnsafe">
+  ): Promise<void> {
+    if (this.imageColumnEnsured) return;
+    try {
+      const cols = await prisma.$queryRawUnsafe<Array<{ name: string }>>(
+        `PRAGMA table_info("Medicine")`
+      );
+      if (!cols.some((c) => c.name === "imageUrl")) {
+        await prisma.$executeRawUnsafe(
+          `ALTER TABLE "Medicine" ADD COLUMN "imageUrl" TEXT NOT NULL DEFAULT ''`
+        );
+      }
+      this.imageColumnEnsured = true;
+    } catch {
+      // Ignore if table doesn't exist yet; initializeDatabase handles creation
+    }
+  }
+
+  static async readImageMap(
+    prisma: Pick<Awaited<ReturnType<typeof getPrisma>>, "$queryRawUnsafe" | "$executeRawUnsafe">,
+    medicineId?: string
+  ): Promise<Map<string, string>> {
+    const map = new Map<string, string>();
+    try {
+      await this.ensureImageColumn(prisma);
+      const rows = medicineId
+        ? await prisma.$queryRawUnsafe<Array<{ id: string; imageUrl: string | null }>>(
+            `SELECT "id", "imageUrl" FROM "Medicine" WHERE "id" = ?`,
+            medicineId
+          )
+        : await prisma.$queryRawUnsafe<Array<{ id: string; imageUrl: string | null }>>(
+            `SELECT "id", "imageUrl" FROM "Medicine" WHERE COALESCE("imageUrl", '') <> ''`
+          );
+      for (const r of rows) {
+        if (r.imageUrl) map.set(r.id, r.imageUrl);
+      }
+    } catch {
+      // Ignore if database isn't initialized yet
+    }
+    return map;
+  }
+
+  private static async writeImageUrl(
+    tx: Pick<Awaited<ReturnType<typeof getPrisma>>, "$queryRawUnsafe" | "$executeRawUnsafe">,
+    medicineId: string,
+    imageUrl: string
+  ): Promise<void> {
+    await this.ensureImageColumn(tx);
+    await tx.$executeRawUnsafe(
+      `UPDATE "Medicine" SET "imageUrl" = ? WHERE "id" = ?`,
+      imageUrl,
+      medicineId
+    );
+  }
+
   static async getAll(userOverride?: SessionUser) {
     requireSession(userOverride ?? AuthenticationService.getSession());
     const prisma = await getPrisma();
     const now = new Date();
-    const rows = await prisma.medicine.findMany({
-      where: { isActive: true },
-      include: { category: true, batches: { orderBy: { expiryDate: "asc" } } },
-      orderBy: { createdAt: "desc" },
-    });
-    return rows.map((m) => mapCatalogMedicine(m, now));
+    const [rows, imageMap] = await Promise.all([
+      prisma.medicine.findMany({
+        where: { isActive: true },
+        include: { category: true, batches: { orderBy: { expiryDate: "asc" } } },
+        orderBy: { createdAt: "desc" },
+      }),
+      this.readImageMap(prisma),
+    ]);
+    return rows.map((m) => mapCatalogMedicine(m, now, imageMap.get(m.id) ?? ""));
   }
 
   static async getCatalog(rawQuery: unknown = {}, userOverride?: SessionUser) {
@@ -113,17 +188,31 @@ export class MedicineService {
     const prisma = await getPrisma();
     const now = new Date();
 
-    const [rows, categories, settings] = await Promise.all([
+    const statusWhere =
+      q.status === "all" ? {} : { isActive: q.status === "active" };
+
+    const [rows, activeRows, archivedMedicines, categories, settings, imageMap] = await Promise.all([
       prisma.medicine.findMany({
-        where: { isActive: true },
+        where: statusWhere,
         include: { category: true, batches: { orderBy: { expiryDate: "asc" } } },
         orderBy: { createdAt: "desc" },
       }),
+      q.status === "active"
+        ? Promise.resolve(null)
+        : prisma.medicine.findMany({
+            where: { isActive: true },
+            include: { category: true, batches: { orderBy: { expiryDate: "asc" } } },
+          }),
+      prisma.medicine.count({ where: { isActive: false } }),
       prisma.category.findMany({ orderBy: { name: "asc" } }),
       prisma.pharmacySettings.findUnique({ where: { id: "default" } }),
+      this.readImageMap(prisma),
     ]);
 
-    const allMedicines = rows.map((m) => mapCatalogMedicine(m, now));
+    const allMedicines = rows.map((m) => mapCatalogMedicine(m, now, imageMap.get(m.id) ?? ""));
+    const activeSummarySource = activeRows
+      ? activeRows.map((m) => mapCatalogMedicine(m, now, imageMap.get(m.id) ?? ""))
+      : allMedicines;
     const term = q.search.trim().toLowerCase();
 
     const filtered = allMedicines.filter((m) => {
@@ -153,12 +242,12 @@ export class MedicineService {
     const start = (page - 1) * q.pageSize;
     const medicines = filtered.slice(start, start + q.pageSize);
 
-    const lowStockCount = allMedicines.filter((m) => m.totalStock <= m.reorderLevel).length;
-    const outOfStockCount = allMedicines.filter((m) => m.totalStock === 0).length;
-    const rxCount = allMedicines.filter((m) => m.requiresPrescription).length;
-    const totalUnits = allMedicines.reduce((sum, m) => sum + m.totalStock, 0);
+    const lowStockCount = activeSummarySource.filter((m) => m.totalStock <= m.reorderLevel).length;
+    const outOfStockCount = activeSummarySource.filter((m) => m.totalStock === 0).length;
+    const rxCount = activeSummarySource.filter((m) => m.requiresPrescription).length;
+    const totalUnits = activeSummarySource.reduce((sum, m) => sum + m.totalStock, 0);
     const retailStockValue = Number(
-      allMedicines.reduce((sum, m) => sum + m.sellableStock * m.sellingPrice, 0).toFixed(2)
+      activeSummarySource.reduce((sum, m) => sum + m.sellableStock * m.sellingPrice, 0).toFixed(2)
     );
 
     return {
@@ -170,7 +259,8 @@ export class MedicineService {
         active: c.active,
       })),
       summary: {
-        totalMedicines: allMedicines.length,
+        totalMedicines: activeSummarySource.length,
+        archivedMedicines,
         categoriesCount: categories.length,
         lowStockCount,
         outOfStockCount,
@@ -191,10 +281,13 @@ export class MedicineService {
   static async getById(id: string, userOverride?: SessionUser) {
     requireSession(userOverride ?? AuthenticationService.getSession());
     const prisma = await getPrisma();
-    const m = await prisma.medicine.findUnique({
-      where: { id },
-      include: { category: true, batches: { orderBy: { expiryDate: "asc" } } },
-    });
+    const [m, imageMap] = await Promise.all([
+      prisma.medicine.findUnique({
+        where: { id },
+        include: { category: true, batches: { orderBy: { expiryDate: "asc" } } },
+      }),
+      this.readImageMap(prisma, id),
+    ]);
     if (!m) throw new ServiceError("NOT_FOUND", "Medicine not found.");
     return {
       id: m.id,
@@ -214,6 +307,7 @@ export class MedicineService {
       requiresPrescription: m.requiresPrescription,
       manufacturer: m.manufacturer,
       description: m.description,
+      imageUrl: imageMap.get(m.id) ?? "",
       batches: m.batches.map((b) => ({
         id: b.id,
         medicineId: b.medicineId,
@@ -228,27 +322,120 @@ export class MedicineService {
     };
   }
 
+  private static async resolveOrCreateCategoryId(
+    tx: Pick<Awaited<ReturnType<typeof getPrisma>>, "category">,
+    categoryId?: string,
+    categoryName?: string
+  ): Promise<string | undefined> {
+    if (categoryId) return categoryId;
+    const trimmed = categoryName?.trim();
+    if (trimmed) {
+      const existingCats = await tx.category.findMany();
+      const matched = existingCats.find((c) => c.name.toLowerCase() === trimmed.toLowerCase());
+      if (matched) return matched.id;
+      const created = await tx.category.create({
+        data: { name: trimmed, description: "", active: true },
+      });
+      return created.id;
+    }
+    return undefined;
+  }
+
+  private static async ensureMasterOptionName(
+    tx: Pick<Awaited<ReturnType<typeof getPrisma>>, "masterOption">,
+    kind: "dosageForm" | "unit",
+    rawName: string
+  ): Promise<string> {
+    const trimmed = rawName.trim();
+    if (!trimmed) return rawName;
+    const existing = await tx.masterOption.findMany({ where: { kind } });
+    const matched = existing.find((o) => o.name.toLowerCase() === trimmed.toLowerCase());
+    if (matched) return matched.name;
+    const created = await tx.masterOption.create({
+      data: { kind, name: trimmed, description: "", active: true },
+    });
+    return created.name;
+  }
+
+  private static async generateUniqueSku(
+    tx: Pick<Awaited<ReturnType<typeof getPrisma>>, "medicine">
+  ): Promise<string> {
+    const total = await tx.medicine.count();
+    let seq = 2001 + total;
+    for (let attempt = 0; attempt < 25; attempt++) {
+      const candidate = `MED-${seq + attempt}`;
+      const exists = await tx.medicine.findUnique({ where: { sku: candidate }, select: { id: true } });
+      if (!exists) return candidate;
+    }
+    while (true) {
+      const candidate = `MED-${Date.now().toString(36).toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
+      const exists = await tx.medicine.findUnique({ where: { sku: candidate }, select: { id: true } });
+      if (!exists) return candidate;
+    }
+  }
+
+  private static async assertUniqueMedicineIdentifiers(
+    tx: Pick<Awaited<ReturnType<typeof getPrisma>>, "medicine">,
+    sku?: string,
+    barcode?: string | null,
+    excludeId?: string
+  ): Promise<void> {
+    if (sku) {
+      const existingSku = await tx.medicine.findUnique({
+        where: { sku },
+        select: { id: true, name: true, isActive: true },
+      });
+      if (existingSku && existingSku.id !== excludeId) {
+        if (existingSku.isActive) {
+          throw new ServiceError(
+            "DUPLICATE_SKU",
+            `SKU "${sku}" is already assigned to medicine "${existingSku.name}". Enter a different SKU or leave it blank to auto-generate.`
+          );
+        }
+        throw new ServiceError(
+          "DUPLICATE_SKU",
+          `SKU "${sku}" belongs to archived medicine "${existingSku.name}". Switch the Medicines filter to Archived to restore or permanently delete it, or leave SKU blank to auto-generate.`
+        );
+      }
+    }
+    if (barcode) {
+      const existingBarcode = await tx.medicine.findUnique({
+        where: { barcode },
+        select: { id: true, name: true, isActive: true },
+      });
+      if (existingBarcode && existingBarcode.id !== excludeId) {
+        const statusHint = existingBarcode.isActive ? "" : " (archived)";
+        throw new ServiceError(
+          "DUPLICATE_BARCODE",
+          `Barcode "${barcode}" is already assigned to${statusHint} medicine "${existingBarcode.name}".`
+        );
+      }
+    }
+  }
+
   static async create(rawInput: unknown, userOverride?: SessionUser) {
     const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
     const input = MedicineCreateSchema.parse(rawInput);
     const prisma = await getPrisma();
 
-    let categoryId = input.categoryId;
-    if (!categoryId && input.categoryName) {
-      const cat = await prisma.category.findUnique({ where: { name: input.categoryName } });
-      if (cat) categoryId = cat.id;
-    }
-    if (!categoryId) {
-      const firstCat = await prisma.category.findFirst();
-      if (!firstCat) throw new ServiceError("MISSING_CATEGORY", "Create a medicine category first.");
-      categoryId = firstCat.id;
-    }
-
-    const sku = input.sku || `MED-${Date.now().toString().slice(-6)}`;
+    const requestedSku = input.sku?.trim() || "";
+    const normalizedBarcode = input.barcode?.trim() || null;
     const costPesewas = toPesewas(input.costPrice);
     const sellPesewas = toPesewas(input.sellingPrice);
 
     const created = await prisma.$transaction(async (tx) => {
+      await this.assertUniqueMedicineIdentifiers(tx, requestedSku || undefined, normalizedBarcode);
+      const sku = requestedSku || (await this.generateUniqueSku(tx));
+
+      let categoryId = await this.resolveOrCreateCategoryId(tx, input.categoryId, input.categoryName);
+      if (!categoryId) {
+        const firstCat = await tx.category.findFirst();
+        if (!firstCat) throw new ServiceError("MISSING_CATEGORY", "Create a medicine category first.");
+        categoryId = firstCat.id;
+      }
+      const dosageForm = await this.ensureMasterOptionName(tx, "dosageForm", input.dosageForm);
+      const unit = await this.ensureMasterOptionName(tx, "unit", input.unit);
+
       const med = await tx.medicine.create({
         data: {
           name: input.name,
@@ -257,10 +444,10 @@ export class MedicineService {
           sku,
           categoryId,
           description: input.description,
-          dosageForm: input.dosageForm,
-          unit: input.unit,
+          dosageForm,
+          unit,
           strength: input.strength,
-          barcode: input.barcode || null,
+          barcode: normalizedBarcode,
           costPrice: costPesewas,
           sellingPrice: sellPesewas,
           reorderLevel: input.reorderLevel,
@@ -269,12 +456,16 @@ export class MedicineService {
         },
       });
 
+      if (input.imageUrl) {
+        await this.writeImageUrl(tx, med.id, input.imageUrl);
+      }
+
       if (input.initialBatch && input.initialBatch.quantity > 0) {
         const batch = await tx.medicineBatch.create({
           data: {
             medicineId: med.id,
             batchNumber: input.initialBatch.batchNumber,
-            expiryDate: new Date(input.initialBatch.expiryDate),
+            expiryDate: parseDateInput(input.initialBatch.expiryDate, "Opening batch expiry date"),
             quantity: input.initialBatch.quantity,
             costPrice: costPesewas,
             sellingPrice: sellPesewas,
@@ -315,40 +506,52 @@ export class MedicineService {
     const input = MedicineUpdateSchema.parse(rawInput);
     const prisma = await getPrisma();
 
-    let categoryId = input.categoryId;
-    if (!categoryId && input.categoryName) {
-      const cat = await prisma.category.findUnique({ where: { name: input.categoryName } });
-      if (cat) categoryId = cat.id;
-    }
+    const nextSku = input.sku?.trim() || undefined;
+    const nextBarcode = input.barcode !== undefined ? (input.barcode?.trim() || null) : undefined;
 
-    const updated = await prisma.medicine.update({
-      where: { id },
-      data: {
-        ...(input.name !== undefined && { name: input.name }),
-        ...(input.genericName !== undefined && { genericName: input.genericName }),
-        ...(input.brandName !== undefined && { brandName: input.brandName }),
-        ...(input.sku !== undefined && { sku: input.sku }),
-        ...(categoryId !== undefined && { categoryId }),
-        ...(input.description !== undefined && { description: input.description }),
-        ...(input.dosageForm !== undefined && { dosageForm: input.dosageForm }),
-        ...(input.unit !== undefined && { unit: input.unit }),
-        ...(input.strength !== undefined && { strength: input.strength }),
-        ...(input.barcode !== undefined && { barcode: input.barcode || null }),
-        ...(input.costPrice !== undefined && { costPrice: toPesewas(input.costPrice) }),
-        ...(input.sellingPrice !== undefined && { sellingPrice: toPesewas(input.sellingPrice) }),
-        ...(input.reorderLevel !== undefined && { reorderLevel: input.reorderLevel }),
-        ...(input.requiresPrescription !== undefined && { requiresPrescription: input.requiresPrescription }),
-        ...(input.manufacturer !== undefined && { manufacturer: input.manufacturer }),
-      },
-    });
+    const updated = await prisma.$transaction(async (tx) => {
+      await this.assertUniqueMedicineIdentifiers(tx, nextSku, nextBarcode, id);
 
-    await recordAudit(prisma, {
-      userId: actor.id,
-      actorName: actor.fullName,
-      action: "UPDATE_MEDICINE",
-      entity: "Medicine",
-      entityId: updated.id,
-      details: `Updated ${updated.name}`,
+      const categoryId = await this.resolveOrCreateCategoryId(tx, input.categoryId, input.categoryName);
+      const dosageForm =
+        input.dosageForm !== undefined ? await this.ensureMasterOptionName(tx, "dosageForm", input.dosageForm) : undefined;
+      const unit =
+        input.unit !== undefined ? await this.ensureMasterOptionName(tx, "unit", input.unit) : undefined;
+
+      const med = await tx.medicine.update({
+        where: { id },
+        data: {
+          ...(input.name !== undefined && { name: input.name }),
+          ...(input.genericName !== undefined && { genericName: input.genericName }),
+          ...(input.brandName !== undefined && { brandName: input.brandName }),
+          ...(nextSku !== undefined && { sku: nextSku }),
+          ...(categoryId !== undefined && { categoryId }),
+          ...(input.description !== undefined && { description: input.description }),
+          ...(dosageForm !== undefined && { dosageForm }),
+          ...(unit !== undefined && { unit }),
+          ...(input.strength !== undefined && { strength: input.strength }),
+          ...(nextBarcode !== undefined && { barcode: nextBarcode }),
+          ...(input.costPrice !== undefined && { costPrice: toPesewas(input.costPrice) }),
+          ...(input.sellingPrice !== undefined && { sellingPrice: toPesewas(input.sellingPrice) }),
+          ...(input.reorderLevel !== undefined && { reorderLevel: input.reorderLevel }),
+          ...(input.requiresPrescription !== undefined && { requiresPrescription: input.requiresPrescription }),
+          ...(input.manufacturer !== undefined && { manufacturer: input.manufacturer }),
+        },
+      });
+
+      if (input.imageUrl !== undefined) {
+        await this.writeImageUrl(tx, id, input.imageUrl);
+      }
+
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "UPDATE_MEDICINE",
+        entity: "Medicine",
+        entityId: med.id,
+        details: `Updated ${med.name}`,
+      });
+      return med;
     });
 
     return this.getById(updated.id, actor);
@@ -374,6 +577,78 @@ export class MedicineService {
         entity: "Medicine",
         entityId: id,
         details: `Archived ${existing.name} (${existing.sku})`,
+      });
+    });
+
+    return { ok: true as const, id };
+  }
+
+  static async restore(id: string, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const prisma = await getPrisma();
+    const existing = await prisma.medicine.findUnique({ where: { id } });
+    if (!existing || existing.isActive) {
+      throw new ServiceError("NOT_FOUND", "Archived medicine not found.");
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.medicine.update({
+        where: { id },
+        data: { isActive: true },
+      });
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "RESTORE_MEDICINE",
+        entity: "Medicine",
+        entityId: id,
+        details: `Restored ${existing.name} (${existing.sku})`,
+      });
+    });
+
+    return { ok: true as const, id };
+  }
+
+  static async deletePermanent(id: string, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const prisma = await getPrisma();
+    const existing = await prisma.medicine.findUnique({
+      where: { id },
+      include: {
+        _count: {
+          select: {
+            saleItems: true,
+            purchaseItems: true,
+            prescriptionItems: true,
+          },
+        },
+      },
+    });
+    if (!existing) {
+      throw new ServiceError("NOT_FOUND", "Medicine not found.");
+    }
+
+    const { saleItems, purchaseItems, prescriptionItems } = existing._count;
+    if (saleItems > 0 || purchaseItems > 0 || prescriptionItems > 0) {
+      const reasons: string[] = [];
+      if (saleItems > 0) reasons.push(`${saleItems} sale(s)`);
+      if (purchaseItems > 0) reasons.push(`${purchaseItems} purchase(s)`);
+      if (prescriptionItems > 0) reasons.push(`${prescriptionItems} prescription(s)`);
+      throw new ServiceError(
+        "MEDICINE_IN_USE",
+        `Cannot permanently delete "${existing.name}" because it is linked to ${reasons.join(", ")}. Archive it instead to preserve transaction history.`
+      );
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.medicine.delete({ where: { id } });
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "DELETE_MEDICINE_PERMANENT",
+        entity: "Medicine",
+        entityId: id,
+        details: `Permanently deleted ${existing.name} (${existing.sku})`,
       });
     });
 
@@ -641,6 +916,7 @@ export class MedicineService {
 
   static async getMasterOptions(kind?: string, userOverride?: SessionUser) {
     requireSession(userOverride ?? AuthenticationService.getSession());
+    await ensureDatabaseInitialized();
     const prisma = await getPrisma();
     return prisma.masterOption.findMany({
       where: kind ? { kind } : undefined,

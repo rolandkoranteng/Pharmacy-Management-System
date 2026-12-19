@@ -13,6 +13,7 @@ export type Medicine = {
   requiresPrescription: boolean;
   manufacturer: string;
   description: string;
+  imageUrl?: string;
 };
 
 export type StockBatch = {

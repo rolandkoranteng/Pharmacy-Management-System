@@ -13,6 +13,8 @@ import {
   Pill,
   Plus,
   RefreshCw,
+  RotateCcw,
+  Trash2,
   Wallet,
 } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
@@ -46,6 +48,8 @@ type CatalogMedicine = {
   requiresPrescription: boolean;
   manufacturer: string;
   description: string;
+  imageUrl?: string;
+  isActive: boolean;
   totalStock: number;
   sellableStock: number;
   expiredStock: number;
@@ -58,6 +62,7 @@ type CatalogPayload = {
   categories: Array<{ id: string; name: string; description: string; active: boolean }>;
   summary: {
     totalMedicines: number;
+    archivedMedicines: number;
     categoriesCount: number;
     lowStockCount: number;
     outOfStockCount: number;
@@ -90,6 +95,7 @@ export default function MedicinesPage() {
   const [category, setCategory] = useState("All");
   const [stockStatus, setStockStatus] = useState<"all" | "in-stock" | "low-stock" | "out-of-stock">("all");
   const [prescription, setPrescription] = useState<"all" | "rx" | "otc">("all");
+  const [statusFilter, setStatusFilter] = useState<"active" | "archived" | "all">("active");
   const [page, setPage] = useState(1);
 
   const loadCatalog = useCallback(async () => {
@@ -101,6 +107,7 @@ export default function MedicinesPage() {
         category,
         stockStatus,
         prescription,
+        status: statusFilter,
         page,
         pageSize: PAGE_SIZE,
       };
@@ -118,6 +125,7 @@ export default function MedicinesPage() {
           category: filters.category,
           stockStatus: filters.stockStatus,
           prescription: filters.prescription,
+          status: filters.status,
           page: String(filters.page),
           pageSize: String(filters.pageSize),
         });
@@ -134,7 +142,7 @@ export default function MedicinesPage() {
     } finally {
       setLoading(false);
     }
-  }, [query, category, stockStatus, prescription, page]);
+  }, [query, category, stockStatus, prescription, statusFilter, page]);
 
   useEffect(() => {
     if (!hydrated || !currentUser) return;
@@ -163,6 +171,63 @@ export default function MedicinesPage() {
       await Promise.all([loadCatalog(), refreshFromBackend()]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to archive medicine.");
+    } finally {
+      setArchivingId(null);
+    }
+  }
+
+  async function handleRestore(med: CatalogMedicine) {
+    if (!canEdit || archivingId) return;
+    setErrorMsg("");
+    setStatusMsg("");
+    setArchivingId(med.id);
+    try {
+      const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
+      if (api) {
+        const res = await api.medicines.restore(med.id);
+        if (!res.ok) throw new Error(res.error);
+      } else {
+        const res = await fetch(`/api/medicines/${med.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "restore" }),
+        });
+        const json = await res.json();
+        if (!json.ok) throw new Error(json.error || "Failed to restore medicine.");
+      }
+      setStatusMsg(`Restored "${med.name}" (${med.sku}) back to active catalog.`);
+      await Promise.all([loadCatalog(), refreshFromBackend()]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to restore medicine.");
+    } finally {
+      setArchivingId(null);
+    }
+  }
+
+  async function handleDeletePermanent(med: CatalogMedicine) {
+    if (!canEdit || archivingId) return;
+    const confirmed = window.confirm(
+      `Permanently delete "${med.name}" (${med.sku})?\n\nThis will remove the medicine, its stock batches, and stock movement records permanently and free its SKU. This cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    setErrorMsg("");
+    setStatusMsg("");
+    setArchivingId(med.id);
+    try {
+      const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
+      if (api) {
+        const res = await api.medicines.deletePermanent(med.id);
+        if (!res.ok) throw new Error(res.error);
+      } else {
+        const res = await fetch(`/api/medicines/${med.id}?permanent=true`, { method: "DELETE" });
+        const json = await res.json();
+        if (!json.ok) throw new Error(json.error || "Failed to permanently delete medicine.");
+      }
+      setStatusMsg(`Permanently deleted "${med.name}" (${med.sku}).`);
+      await Promise.all([loadCatalog(), refreshFromBackend()]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to permanently delete medicine.");
     } finally {
       setArchivingId(null);
     }
@@ -306,6 +371,21 @@ export default function MedicinesPage() {
               <option value="rx">Prescription Only (Rx)</option>
               <option value="otc">Over-the-Counter (OTC)</option>
             </select>
+
+            <select
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value as "active" | "archived" | "all");
+                setPage(1);
+              }}
+              className={selectClass}
+            >
+              <option value="active">Active Medicines</option>
+              <option value="archived">
+                Archived ({summary?.archivedMedicines ?? 0})
+              </option>
+              <option value="all">All (Active & Archived)</option>
+            </select>
           </div>
         </div>
 
@@ -341,23 +421,43 @@ export default function MedicinesPage() {
                   return (
                     <tr key={med.id} className="hover:bg-gray-50/60 dark:hover:bg-[#151b2b]/60">
                       <td className="p-3.5 pl-5">
-                        <div className="flex items-center gap-2">
-                          <Link
-                            href={`/dashboard/medicines/${med.id}`}
-                            className="font-semibold text-gray-900 dark:text-slate-100 hover:text-indigo-600"
-                          >
-                            {med.name}
-                          </Link>
-                          {med.requiresPrescription && (
-                            <span className="text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">
-                              Rx
-                            </span>
-                          )}
+                        <div className="flex items-center gap-3">
+                          <div className="h-10 w-10 rounded-lg border-[0.5px] border-black/10 dark:border-white/10 bg-gray-50 dark:bg-[#151b2b] overflow-hidden flex items-center justify-center shrink-0">
+                            {med.imageUrl ? (
+                              <img
+                                src={med.imageUrl}
+                                alt={med.name}
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              <Pill className="h-4 w-4 text-gray-400" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <Link
+                                href={`/dashboard/medicines/${med.id}`}
+                                className="font-semibold text-gray-900 dark:text-slate-100 hover:text-indigo-600"
+                              >
+                                {med.name}
+                              </Link>
+                              {med.requiresPrescription && (
+                                <span className="text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">
+                                  Rx
+                                </span>
+                              )}
+                              {!med.isActive && (
+                                <span className="text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                                  Archived
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-gray-400">
+                              {med.genericName}
+                              {med.strength ? ` · ${med.strength}` : ""}
+                            </p>
+                          </div>
                         </div>
-                        <p className="text-xs text-gray-400">
-                          {med.genericName}
-                          {med.strength ? ` · ${med.strength}` : ""}
-                        </p>
                       </td>
                       <td className="p-3.5 font-mono text-xs text-gray-500">{med.sku}</td>
                       <td className="p-3.5 text-xs text-gray-600 dark:text-slate-300">{med.category}</td>
@@ -392,21 +492,44 @@ export default function MedicinesPage() {
                           </Link>
                           {canEdit && (
                             <>
-                              <Link
-                                href={`/dashboard/medicines/${med.id}/edit`}
-                                className="p-1.5 rounded-lg text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/10"
-                                title="Edit"
-                              >
-                                <Pencil className="h-4 w-4" />
-                              </Link>
+                              {med.isActive ? (
+                                <>
+                                  <Link
+                                    href={`/dashboard/medicines/${med.id}/edit`}
+                                    className="p-1.5 rounded-lg text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/10"
+                                    title="Edit"
+                                  >
+                                    <Pencil className="h-4 w-4" />
+                                  </Link>
+                                  <button
+                                    type="button"
+                                    disabled={archivingId === med.id}
+                                    onClick={() => void handleArchive(med)}
+                                    className="p-1.5 rounded-lg text-gray-400 hover:text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-500/10 disabled:opacity-40"
+                                    title="Archive medicine"
+                                  >
+                                    <Archive className="h-4 w-4" />
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={archivingId === med.id}
+                                  onClick={() => void handleRestore(med)}
+                                  className="p-1.5 rounded-lg text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 disabled:opacity-40"
+                                  title="Restore medicine"
+                                >
+                                  <RotateCcw className="h-4 w-4" />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={archivingId === med.id}
-                                onClick={() => void handleArchive(med)}
+                                onClick={() => void handleDeletePermanent(med)}
                                 className="p-1.5 rounded-lg text-gray-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 disabled:opacity-40"
-                                title="Archive medicine"
+                                title="Delete permanently"
                               >
-                                <Archive className="h-4 w-4" />
+                                <Trash2 className="h-4 w-4" />
                               </button>
                             </>
                           )}

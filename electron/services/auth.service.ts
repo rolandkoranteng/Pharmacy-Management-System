@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import argon2 from "argon2";
 import { z } from "zod";
+import { ensureDatabaseInitialized } from "../database/initialize";
 import { ensureDirectory, getAppDataRoot, getPrisma } from "../database/prisma";
 import { recordAudit, requireRole, requireSession, ServiceError, type SessionUser, type UserRole } from "./context";
 
@@ -37,6 +38,55 @@ const ResetPasswordSchema = z.object({
   token: z.string().trim().min(10, "Reset token is invalid"),
   newPassword: z.string().min(8, "Password must be at least 8 characters"),
 });
+
+/** Failed attempts allowed per account inside the lockout window before sign-in is refused. */
+export const MAX_FAILED_ATTEMPTS = 5;
+export const LOCKOUT_WINDOW_MINUTES = 15;
+
+/**
+ * desktop: true (default) when called from the Electron main process — the session becomes the app-wide
+ * desktop session and "remember me" persists it to disk. Web/HTTP callers must pass false so a browser
+ * login never changes who is signed in to the desktop app.
+ */
+export type AuthCallOptions = { desktop?: boolean };
+
+/**
+ * Counts recent failures of `action` for a user since the later of their last successful sign-in and the
+ * lockout window start. Uses the audit log, so it is shared by every process using the database.
+ */
+async function recentFailures(
+  prisma: Awaited<ReturnType<typeof getPrisma>>,
+  userId: string,
+  action: string,
+  lastSuccessAt: Date | null
+): Promise<{ count: number; oldest: Date | null }> {
+  const windowStart = new Date(Date.now() - LOCKOUT_WINDOW_MINUTES * 60 * 1000);
+  // A completed password reset (via the offline recovery key) also clears the lockout.
+  const lastReset = await prisma.auditLog.findFirst({
+    where: { entityId: userId, action: "RESET_PASSWORD" },
+    orderBy: { createdAt: "desc" },
+    select: { createdAt: true },
+  });
+  let since = windowStart;
+  for (const candidate of [lastSuccessAt, lastReset?.createdAt ?? null]) {
+    if (candidate && candidate > since) since = candidate;
+  }
+  const rows = await prisma.auditLog.findMany({
+    where: { entityId: userId, action, createdAt: { gt: since } },
+    select: { createdAt: true },
+    orderBy: { createdAt: "asc" },
+  });
+  return { count: rows.length, oldest: rows[0]?.createdAt ?? null };
+}
+
+function lockoutError(oldest: Date | null): ServiceError {
+  const unlockAt = (oldest?.getTime() ?? Date.now()) + LOCKOUT_WINDOW_MINUTES * 60 * 1000;
+  const minutes = Math.max(1, Math.ceil((unlockAt - Date.now()) / 60000));
+  return new ServiceError(
+    "ACCOUNT_LOCKED",
+    `Too many failed attempts. For security, try again in ${minutes} minute${minutes === 1 ? "" : "s"}, or ask an administrator.`
+  );
+}
 
 let currentSession: SessionUser | null = null;
 let currentSessionToken: string | null = null;
@@ -94,6 +144,7 @@ export class AuthenticationService {
   }
 
   static async getSetupStatus(): Promise<{ needsSetup: boolean; userCount: number }> {
+    await ensureDatabaseInitialized();
     const prisma = await getPrisma();
     const userCount = await prisma.user.count();
     return { needsSetup: userCount === 0, userCount };
@@ -151,7 +202,11 @@ export class AuthenticationService {
     return user;
   }
 
-  static async setupInitialAdmin(rawInput: unknown): Promise<SessionUser & { recoveryKey: string; sessionToken: string }> {
+  static async setupInitialAdmin(
+    rawInput: unknown,
+    opts: AuthCallOptions = {}
+  ): Promise<SessionUser & { recoveryKey: string; sessionToken: string }> {
+    const desktop = opts.desktop ?? true;
     const input = SetupAdminSchema.parse(rawInput);
     const prisma = await getPrisma();
     const existingCount = await prisma.user.count();
@@ -200,14 +255,17 @@ export class AuthenticationService {
       role: created.role as UserRole,
       isActive: created.isActive,
     };
-    currentSession = session;
-    currentSessionToken = sessionToken;
-    writeDesktopSessionFile(input.rememberMe ? sessionToken : null);
+    if (desktop) {
+      currentSession = session;
+      currentSessionToken = sessionToken;
+      writeDesktopSessionFile(input.rememberMe ? sessionToken : null);
+    }
 
     return { ...session, recoveryKey, sessionToken };
   }
 
-  static async login(rawInput: unknown): Promise<SessionUser & { sessionToken: string }> {
+  static async login(rawInput: unknown, opts: AuthCallOptions = {}): Promise<SessionUser & { sessionToken: string }> {
+    const desktop = opts.desktop ?? true;
     const input = LoginSchema.parse(rawInput);
     const prisma = await getPrisma();
     const user = await prisma.user.findUnique({ where: { username: input.username } });
@@ -219,6 +277,11 @@ export class AuthenticationService {
         details: `Failed sign-in attempt for unknown or disabled user '${input.username}'`,
       });
       throw new ServiceError("INVALID_CREDENTIALS", "Invalid username or password.");
+    }
+
+    const failures = await recentFailures(prisma, user.id, "LOGIN_FAILED", user.lastLoginAt);
+    if (failures.count >= MAX_FAILED_ATTEMPTS) {
+      throw lockoutError(failures.oldest);
     }
 
     const valid = await argon2.verify(user.passwordHash, input.password);
@@ -247,9 +310,11 @@ export class AuthenticationService {
       role: user.role as UserRole,
       isActive: user.isActive,
     };
-    currentSession = session;
-    currentSessionToken = sessionToken;
-    writeDesktopSessionFile(input.rememberMe ? sessionToken : null);
+    if (desktop) {
+      currentSession = session;
+      currentSessionToken = sessionToken;
+      writeDesktopSessionFile(input.rememberMe ? sessionToken : null);
+    }
 
     await recordAudit(prisma, {
       userId: user.id,
@@ -266,16 +331,18 @@ export class AuthenticationService {
   static async logout(explicitToken?: string): Promise<{ ok: true }> {
     const prisma = await getPrisma();
     const tokenToDelete = explicitToken || currentSessionToken;
+    // Audit the user who owns the token being revoked (not whoever the desktop session happens to be).
+    const actor = explicitToken ? await this.getSessionByToken(explicitToken) : currentSession;
     if (tokenToDelete) {
       await prisma.authSession.deleteMany({ where: { tokenHash: sha256(tokenToDelete) } });
     }
-    if (currentSession) {
+    if (actor) {
       await recordAudit(prisma, {
-        userId: currentSession.id,
-        actorName: currentSession.fullName,
+        userId: actor.id,
+        actorName: actor.fullName,
         action: "LOGOUT",
         entity: "User",
-        entityId: currentSession.id,
+        entityId: actor.id,
         details: "Signed out",
       });
     }
@@ -293,6 +360,11 @@ export class AuthenticationService {
     const user = await prisma.user.findUnique({ where: { username: input.username } });
     if (!user || !user.isActive || !user.recoveryCodeHash) {
       throw new ServiceError("INVALID_RECOVERY", "Invalid username or offline recovery key.");
+    }
+
+    const resetFailures = await recentFailures(prisma, user.id, "PASSWORD_RESET_DENIED", null);
+    if (resetFailures.count >= MAX_FAILED_ATTEMPTS) {
+      throw lockoutError(resetFailures.oldest);
     }
 
     const validKey = await argon2.verify(user.recoveryCodeHash, input.recoveryKey);

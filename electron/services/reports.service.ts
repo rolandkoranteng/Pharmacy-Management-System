@@ -1407,7 +1407,7 @@ export class ReportService {
 
     for (const s of sales) {
       const effectivePaid = Math.min(s.amountPaid, s.total);
-      const balancePesewas = s.status === "Returned" ? 0 : Math.max(0, s.total - effectivePaid);
+      const balancePesewas = s.status === "Returned" ? 0 : Math.max(0, s.total - effectivePaid - s.creditedAmount);
       const netSaleValue = s.status === "Returned" ? 0 : s.total;
 
       if (!s.customerId) {

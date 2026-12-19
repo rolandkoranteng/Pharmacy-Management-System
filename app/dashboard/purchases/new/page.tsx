@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { AlertCircle, Plus, RefreshCw, Trash2, Truck } from "lucide-react";
 import { usePharma } from "@/components/pharma/pharma-provider";
 import {
+  NumberInput,
   PageHeader,
   TabLinks,
   formatMoney,
@@ -242,12 +243,11 @@ export default function NewPurchasePage() {
             <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
               Deposit Paid ({cur})
             </label>
-            <input
-              type="number"
+            <NumberInput
               min={0}
-              step="0.01"
               value={paidAmount}
-              onChange={(e) => setPaidAmount(Math.max(0, Number(e.target.value) || 0))}
+              onValueChange={setPaidAmount}
+              placeholder="0.00"
               disabled={!canCreate}
               className={inputClass}
             />
@@ -322,13 +322,14 @@ export default function NewPurchasePage() {
                     </div>
                     <div className="sm:col-span-2">
                       <label className="text-[11px] text-gray-500 mb-1 block">Qty</label>
-                      <input
-                        type="number"
+                      <NumberInput
                         min={1}
+                        integer
+                        emptyValue={1}
                         value={line.orderedQty}
-                        onChange={(e) =>
+                        onValueChange={(nextQty) =>
                           setItems((prev) =>
-                            prev.map((p, i) => (i === idx ? { ...p, orderedQty: Math.max(1, Number(e.target.value) || 1) } : p))
+                            prev.map((p, i) => (i === idx ? { ...p, orderedQty: nextQty } : p))
                           )
                         }
                         disabled={!canCreate}
@@ -337,14 +338,12 @@ export default function NewPurchasePage() {
                     </div>
                     <div className="sm:col-span-2">
                       <label className="text-[11px] text-gray-500 mb-1 block">Unit Cost ({cur})</label>
-                      <input
-                        type="number"
+                      <NumberInput
                         min={0}
-                        step="0.01"
                         value={line.unitCost}
-                        onChange={(e) =>
+                        onValueChange={(nextCost) =>
                           setItems((prev) =>
-                            prev.map((p, i) => (i === idx ? { ...p, unitCost: Math.max(0, Number(e.target.value) || 0) } : p))
+                            prev.map((p, i) => (i === idx ? { ...p, unitCost: nextCost } : p))
                           )
                         }
                         disabled={!canCreate}

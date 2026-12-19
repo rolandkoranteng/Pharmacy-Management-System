@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 import { initializeDatabase } from "@/electron/database/initialize";
 import { AuthenticationService } from "@/electron/services/auth.service";
-import { ServiceError } from "@/electron/services/context";
+import { ServiceError, toSafeInternalError } from "@/electron/services/context";
 
 export const SESSION_COOKIE_NAME = "pharmacare_session";
 
@@ -52,8 +52,8 @@ export function handleAuthError(err: unknown) {
         ? 401
         : err.code === "FORBIDDEN"
           ? 403
-          : err.code === "INVALID_CREDENTIALS" || err.code === "INVALID_RECOVERY" || err.code === "INVALID_TOKEN"
-            ? 400
+          : err.code === "ACCOUNT_LOCKED"
+            ? 429
             : 400;
     return NextResponse.json({ ok: false, code: err.code, error: err.message }, { status });
   }
@@ -61,6 +61,7 @@ export function handleAuthError(err: unknown) {
     const msg = err.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ");
     return NextResponse.json({ ok: false, code: "VALIDATION_ERROR", error: msg }, { status: 400 });
   }
-  const message = err instanceof Error ? err.message : "Authentication error";
-  return NextResponse.json({ ok: false, code: "INTERNAL_ERROR", error: message }, { status: 500 });
+  const safe = toSafeInternalError(err, "api");
+  const status = safe.code === "INTERNAL_ERROR" ? 500 : safe.code === "NOT_FOUND" ? 404 : 409;
+  return NextResponse.json({ ok: false, code: safe.code, error: safe.message }, { status });
 }

@@ -73,6 +73,7 @@ model Medicine {
   sku                  String   @unique
   categoryId           String
   description          String   @default("")
+  imageUrl             String   @default("")
   dosageForm           String
   unit                 String   @default("Strip (10s)")
   strength             String   @default("")
@@ -163,6 +164,7 @@ model Sale {
   total          Int      // pesewas
   amountPaid     Int      // pesewas
   change         Int      @default(0) // pesewas
+  creditedAmount Int      @default(0) // pesewas of unpaid balance cancelled by returns
   paymentMethod  String   @default("Cash")
   status         String   @default("Completed") // Completed | Partial | Returned
   prescriptionId String?
@@ -200,7 +202,8 @@ model SaleReturn {
   saleId        String
   receiptNumber String
   customerName  String
-  totalRefund   Int      // pesewas
+  totalRefund   Int      // pesewas: full value of returned goods
+  creditApplied Int      @default(0) // pesewas of totalRefund that cancelled an unpaid balance (not paid out)
   reason        String
   restocked     Boolean  @default(true)
   itemsJson     String   @default("[]")

@@ -1,6 +1,6 @@
 import { ipcMain } from "electron";
 import { ZodError } from "zod";
-import { ServiceError } from "../services/context";
+import { ServiceError, toSafeInternalError } from "../services/context";
 
 export type IpcResult<T> =
   | { ok: true; data: T }
@@ -23,8 +23,8 @@ export function registerIpc<TArgs extends unknown[], TResult>(
         const msg = err.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ");
         return { ok: false, code: "VALIDATION_ERROR", error: msg };
       }
-      const message = err instanceof Error ? err.message : "Unexpected backend error.";
-      return { ok: false, code: "INTERNAL_ERROR", error: message };
+      const safe = toSafeInternalError(err, `ipc:${channel}`);
+      return { ok: false, code: safe.code, error: safe.message };
     }
   });
 }

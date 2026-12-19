@@ -44,7 +44,7 @@ export const authClient = {
     password: string;
     pharmacyName?: string;
     rememberMe?: boolean;
-  }): Promise<IpcResponse<DesktopUser & { recoveryKey: string; sessionToken: string }>> {
+  }): Promise<IpcResponse<DesktopUser & { recoveryKey: string }>> {
     if (typeof window !== "undefined" && window.pharmaAPI) {
       return window.pharmaAPI.auth.setupInitialAdmin(input);
     }
@@ -55,7 +55,7 @@ export const authClient = {
     username: string;
     password: string;
     rememberMe?: boolean;
-  }): Promise<IpcResponse<DesktopUser & { sessionToken: string }>> {
+  }): Promise<IpcResponse<DesktopUser>> {
     if (typeof window !== "undefined" && window.pharmaAPI) {
       return window.pharmaAPI.auth.login(input);
     }

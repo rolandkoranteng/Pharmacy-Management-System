@@ -14,6 +14,7 @@ export function registerOperationsIpc(): void {
   registerIpc("suppliers:getById", (id: string) => SupplierService.getById(id));
   registerIpc("suppliers:create", (input: unknown) => SupplierService.create(input));
   registerIpc("suppliers:update", (id: string, input: unknown) => SupplierService.update(id, input));
+  registerIpc("suppliers:delete", (id: string) => SupplierService.delete(id));
 
   registerIpc("customers:getAll", () => CustomerService.getAll());
   registerIpc("customers:getCatalog", (query?: unknown) => CustomerService.getCatalog(query));
@@ -21,6 +22,7 @@ export function registerOperationsIpc(): void {
   registerIpc("customers:getById", (id: string) => CustomerService.getById(id));
   registerIpc("customers:create", (input: unknown) => CustomerService.create(input));
   registerIpc("customers:update", (id: string, input: unknown) => CustomerService.update(id, input));
+  registerIpc("customers:delete", (id: string) => CustomerService.delete(id));
 
   registerIpc("prescriptions:getAll", () => PrescriptionService.getAll());
   registerIpc("prescriptions:getCatalog", (query?: unknown) => PrescriptionService.getCatalog(query));
@@ -40,6 +42,8 @@ export function registerOperationsIpc(): void {
     ExpenseService.settleEntry(compositeId, options as Parameters<typeof ExpenseService.settleEntry>[1])
   );
   registerIpc("accounting:deleteExpense", (compositeId: string) => ExpenseService.deleteExpense(compositeId));
+  registerIpc("accounting:setOpeningBalances", (input: unknown) => ExpenseService.setOpeningBalances(input));
+  registerIpc("accounting:transferFunds", (input: unknown) => ExpenseService.transferFunds(input));
 
   registerIpc("reports:getDashboardStats", () => ReportService.getDashboardStats());
   registerIpc("reports:getDashboardOverview", (query?: unknown) => ReportService.getDashboardOverview(query));

@@ -3,13 +3,16 @@ import { registerIpc } from "./helper";
 import { BackupService } from "../services/backup.service";
 import { resolveDatabasePath, resolveDefaultBackupDir } from "../database/prisma";
 import { AuthenticationService } from "../services/auth.service";
-import { requireRole } from "../services/context";
+import { requireRole, requireSession } from "../services/context";
 
 export function registerBackupIpc(getMainWindow: () => BrowserWindow | null): void {
-  registerIpc("backup:getPaths", () => ({
-    databasePath: resolveDatabasePath(),
-    defaultBackupDir: resolveDefaultBackupDir(),
-  }));
+  registerIpc("backup:getPaths", () => {
+    requireSession(AuthenticationService.getSession());
+    return {
+      databasePath: resolveDatabasePath(),
+      defaultBackupDir: resolveDefaultBackupDir(),
+    };
+  });
 
   registerIpc("backup:create", (targetDir?: string) => BackupService.createBackup(targetDir, false));
   registerIpc("backup:list", (targetDir?: string) => BackupService.listBackups(targetDir));

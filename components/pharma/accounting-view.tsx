@@ -4,8 +4,10 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
+  ArrowLeftRight,
   CheckCircle2,
   Download,
+  Landmark,
   Plus,
   Printer,
   RefreshCw,
@@ -18,6 +20,7 @@ import {
 import { usePharma } from "@/components/pharma/pharma-provider";
 import { DateRangeFilter } from "@/components/pharma/date-range-filter";
 import {
+  NumberInput,
   PageHeader,
   SearchField,
   StatCard,
@@ -49,6 +52,7 @@ type AccountingRow = {
 
 type PaymentBreakdownRow = {
   method: string;
+  openingBalance?: number;
   collectedInflow: number;
   settledOutflow: number;
   outstandingAmount: number;
@@ -101,6 +105,7 @@ type AccountingPayload = {
     settledCount?: number;
     paidIncome: number;
     paidExpenses: number;
+    totalAccountBalance?: number;
   };
   profitLoss?: ProfitLossData;
   pharmacyName: string;
@@ -140,6 +145,18 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
   const [settleMethod, setSettleMethod] = useState("Cash");
   const [settleAmount, setSettleAmount] = useState(0);
   const [settleRef, setSettleRef] = useState("");
+
+  const [showOpeningModal, setShowOpeningModal] = useState(false);
+  const [openingInputs, setOpeningInputs] = useState<Record<string, string>>({});
+  const [openingNote, setOpeningNote] = useState("Starting cash & bank balance");
+  const [savingOpening, setSavingOpening] = useState(false);
+
+  const [showTransferModal, setShowTransferModal] = useState(false);
+  const [transferFrom, setTransferFrom] = useState("Cash");
+  const [transferTo, setTransferTo] = useState("Bank Transfer");
+  const [transferAmount, setTransferAmount] = useState("");
+  const [transferNote, setTransferNote] = useState("");
+  const [savingTransfer, setSavingTransfer] = useState(false);
 
   const queryType: "all" | "income" | "expense" =
     mode === "income" ? "income" : mode === "expenses" ? "expense" : typeFilter;
@@ -340,6 +357,111 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
     }
   }
 
+  function openOpeningBalancesModal() {
+    setErrorMsg("");
+    setDoneMsg("");
+    const map: Record<string, string> = {};
+    for (const m of paymentMethods) {
+      const ch = paymentBreakdown.find((c) => c.method === m);
+      map[m] = String(ch?.openingBalance ?? 0);
+    }
+    setOpeningInputs(map);
+    setOpeningNote("Starting cash & bank balance");
+    setShowOpeningModal(true);
+  }
+
+  async function handleSaveOpeningBalances(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canManage || savingOpening) return;
+    setErrorMsg("");
+    setDoneMsg("");
+    setSavingOpening(true);
+    try {
+      const balances = paymentMethods.map((m) => ({
+        paymentMethod: m,
+        amount: Math.max(0, Number(openingInputs[m]) || 0),
+      }));
+      const body = { balances, note: openingNote.trim() || "Initial account balance" };
+      const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
+      if (api) {
+        const res = await api.accounting.setOpeningBalances(body);
+        if (!res.ok) throw new Error(res.error);
+      } else {
+        const res = await fetch("/api/accounting", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "opening-balances", ...body }),
+        });
+        const json = await res.json();
+        if (!json.ok) throw new Error(json.error || "Failed to save opening balances.");
+      }
+      setShowOpeningModal(false);
+      setDoneMsg("Opening account balances saved (excluded from Profit & Loss revenue).");
+      await Promise.all([loadAccounting(), refreshFromBackend()]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to save opening balances.");
+    } finally {
+      setSavingOpening(false);
+    }
+  }
+
+  function openTransferModal() {
+    setErrorMsg("");
+    setDoneMsg("");
+    const first = paymentMethods[0] || "Cash";
+    const second = paymentMethods.find((m) => m !== first) || first;
+    setTransferFrom(first);
+    setTransferTo(second);
+    setTransferAmount("");
+    setTransferNote("");
+    setShowTransferModal(true);
+  }
+
+  async function handleTransferFunds(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canManage || savingTransfer) return;
+    const amt = Number(transferAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setErrorMsg("Enter a valid transfer amount greater than zero.");
+      return;
+    }
+    if (transferFrom === transferTo) {
+      setErrorMsg("Select two different accounts to transfer between.");
+      return;
+    }
+    setErrorMsg("");
+    setDoneMsg("");
+    setSavingTransfer(true);
+    try {
+      const body = {
+        fromMethod: transferFrom,
+        toMethod: transferTo,
+        amount: amt,
+        note: transferNote.trim(),
+      };
+      const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
+      if (api) {
+        const res = await api.accounting.transferFunds(body);
+        if (!res.ok) throw new Error(res.error);
+      } else {
+        const res = await fetch("/api/accounting", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "transfer", ...body }),
+        });
+        const json = await res.json();
+        if (!json.ok) throw new Error(json.error || "Failed to transfer funds.");
+      }
+      setShowTransferModal(false);
+      setDoneMsg(`Transferred ${formatMoney(amt, cur)} from ${transferFrom} to ${transferTo}.`);
+      await Promise.all([loadAccounting(), refreshFromBackend()]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to transfer funds.");
+    } finally {
+      setSavingTransfer(false);
+    }
+  }
+
   const summary = payload?.summary;
   const pl = payload?.profitLoss;
   const visibleEntries = payload?.entries ?? [];
@@ -504,10 +626,10 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
             <StatCard
               icon={<Wallet className="h-5 w-5 text-indigo-500" />}
               iconBg="bg-indigo-50 dark:bg-indigo-500/10"
-              label="Net Settled Cashflow"
-              value={formatMoney(netSettledCashflow, cur)}
-              sub="Collected inflows minus payouts"
-              positive={netSettledCashflow >= 0}
+              label="Total Accounts Balance"
+              value={formatMoney(summary?.totalAccountBalance ?? netSettledCashflow, cur)}
+              sub="Opening + inflows minus payouts"
+              positive={(summary?.totalAccountBalance ?? netSettledCashflow) >= 0}
             />
           </>
         ) : mode === "profit-loss" ? (
@@ -583,23 +705,46 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
 
       {mode === "payments" && paymentBreakdown.length > 0 && (
         <div className="mb-6">
-          <div className="flex items-center justify-between mb-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">
-              Payment Channel Reconciliation (SQLite)
+              Account Balances &amp; Channel Reconciliation (SQLite)
             </h2>
-            {methodFilter !== "All" && (
-              <button
-                type="button"
-                onClick={() => setMethodFilter("All")}
-                className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
-              >
-                Show all channels
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {canManage && (
+                <>
+                  <button
+                    type="button"
+                    onClick={openOpeningBalancesModal}
+                    className={secondaryBtnClass}
+                  >
+                    <Landmark className="h-3.5 w-3.5" /> Set Opening Balances
+                  </button>
+                  {paymentMethods.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={openTransferModal}
+                      className={secondaryBtnClass}
+                    >
+                      <ArrowLeftRight className="h-3.5 w-3.5" /> Transfer Funds
+                    </button>
+                  )}
+                </>
+              )}
+              {methodFilter !== "All" && (
+                <button
+                  type="button"
+                  onClick={() => setMethodFilter("All")}
+                  className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline px-2"
+                >
+                  Show all channels
+                </button>
+              )}
+            </div>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             {paymentBreakdown.map((ch) => {
               const isSelected = methodFilter === ch.method;
+              const openBal = ch.openingBalance ?? 0;
               return (
                 <button
                   key={ch.method}
@@ -622,6 +767,11 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
                   >
                     {formatMoney(ch.netSettled, cur)}
                   </p>
+                  {openBal > 0 && (
+                    <p className="text-[11px] text-indigo-600 dark:text-indigo-400 mt-0.5 tabular-nums">
+                      Opening: {formatMoney(openBal, cur)}
+                    </p>
+                  )}
                   <div className="mt-1.5 flex items-center justify-between text-[11px] text-gray-500 dark:text-slate-400 tabular-nums">
                     <span className="text-emerald-600 dark:text-emerald-400">
                       + {formatMoney(ch.collectedInflow, cur)}
@@ -885,12 +1035,12 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
               </div>
               <div>
                 <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">Amount ({cur})</label>
-                <input
-                  type="number"
-                  step="0.01"
+                <NumberInput
                   min={0.01}
-                  value={amount || ""}
-                  onChange={(e) => setAmount(Number(e.target.value) || 0)}
+                  value={amount}
+                  blankWhenZero
+                  onValueChange={setAmount}
+                  placeholder="0.00"
                   required
                   disabled={!canManage}
                   className={inputClass}
@@ -1204,13 +1354,13 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
               <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
                 Settlement Amount ({cur})
               </label>
-              <input
-                type="number"
-                step="0.01"
+              <NumberInput
                 min={0.01}
                 max={settleTarget.amount}
-                value={settleAmount || ""}
-                onChange={(e) => setSettleAmount(Number(e.target.value) || 0)}
+                value={settleAmount}
+                blankWhenZero
+                onValueChange={setSettleAmount}
+                placeholder="0.00"
                 disabled={!(settleTarget.id.startsWith("bal:") || settleTarget.id.startsWith("rec:"))}
                 required
                 className={inputClass}
@@ -1240,6 +1390,183 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
               </button>
               <button type="submit" disabled={Boolean(settlingId)} className={primaryBtnClass}>
                 {settlingId ? "Saving..." : "Confirm Payment"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showOpeningModal && (
+        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleSaveOpeningBalances(e)}
+            className={`${panelClass} w-full max-w-md p-6 flex flex-col gap-4 shadow-2xl`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-gray-900 dark:text-slate-100">
+                  Set Opening Account Balances
+                </h3>
+                <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
+                  Enter existing cash drawer, MoMo, or bank balances. These adjust account totals without affecting Profit &amp; Loss.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowOpeningModal(false)}
+                className="p-1 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-3 max-h-72 overflow-y-auto pr-1">
+              {paymentMethods.map((method) => (
+                <div key={method} className="flex items-center justify-between gap-3">
+                  <label className="text-xs font-semibold text-gray-700 dark:text-slate-300 flex-1">
+                    {method} ({cur})
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    onWheel={(e) => e.currentTarget.blur()}
+                    value={openingInputs[method] ?? "0"}
+                    onChange={(e) =>
+                      setOpeningInputs((prev) => ({ ...prev, [method]: e.target.value }))
+                    }
+                    className={`${inputClass} w-36 text-right`}
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div>
+              <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
+                Note (Optional)
+              </label>
+              <input
+                value={openingNote}
+                onChange={(e) => setOpeningNote(e.target.value)}
+                placeholder="e.g. Opening float before system launch"
+                className={inputClass}
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowOpeningModal(false)}
+                className={secondaryBtnClass}
+              >
+                Cancel
+              </button>
+              <button type="submit" disabled={savingOpening} className={primaryBtnClass}>
+                {savingOpening ? "Saving..." : "Save Opening Balances"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showTransferModal && (
+        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleTransferFunds(e)}
+            className={`${panelClass} w-full max-w-md p-6 flex flex-col gap-4 shadow-2xl`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-gray-900 dark:text-slate-100">
+                  Transfer Between Accounts
+                </h3>
+                <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
+                  Record cash-to-bank deposits or MoMo transfers without counting as revenue or expense.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTransferModal(false)}
+                className="p-1 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
+                  From Account
+                </label>
+                <select
+                  value={transferFrom}
+                  onChange={(e) => setTransferFrom(e.target.value)}
+                  className={`${selectClass} w-full`}
+                >
+                  {paymentMethods.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
+                  To Account
+                </label>
+                <select
+                  value={transferTo}
+                  onChange={(e) => setTransferTo(e.target.value)}
+                  className={`${selectClass} w-full`}
+                >
+                  {paymentMethods.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
+                Transfer Amount ({cur})
+              </label>
+              <input
+                type="number"
+                min={0.01}
+                step="0.01"
+                onWheel={(e) => e.currentTarget.blur()}
+                required
+                value={transferAmount}
+                onChange={(e) => setTransferAmount(e.target.value)}
+                placeholder="e.g. 500.00"
+                className={inputClass}
+              />
+            </div>
+
+            <div>
+              <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
+                Reference / Note (Optional)
+              </label>
+              <input
+                value={transferNote}
+                onChange={(e) => setTransferNote(e.target.value)}
+                placeholder="e.g. Daily cash deposit to GCB Bank"
+                className={inputClass}
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowTransferModal(false)}
+                className={secondaryBtnClass}
+              >
+                Cancel
+              </button>
+              <button type="submit" disabled={savingTransfer} className={primaryBtnClass}>
+                {savingTransfer ? "Transferring..." : "Confirm Transfer"}
               </button>
             </div>
           </form>

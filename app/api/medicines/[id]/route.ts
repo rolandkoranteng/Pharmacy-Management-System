@@ -27,7 +27,10 @@ export async function PATCH(
     if (!user) throw new ServiceError("UNAUTHORIZED", "Authentication required.");
     const { id } = await context.params;
     const body = await req.json();
-    const data = await MedicineService.update(id, body, user);
+    const data =
+      body?.action === "restore"
+        ? await MedicineService.restore(id, user)
+        : await MedicineService.update(id, body, user);
     return NextResponse.json({ ok: true, data });
   } catch (err) {
     return handleAuthError(err);
@@ -35,14 +38,17 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _req: Request,
+  req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
     const user = await getRequestSessionUser();
     if (!user) throw new ServiceError("UNAUTHORIZED", "Authentication required.");
     const { id } = await context.params;
-    const data = await MedicineService.archive(id, user);
+    const permanent = new URL(req.url).searchParams.get("permanent") === "true";
+    const data = permanent
+      ? await MedicineService.deletePermanent(id, user)
+      : await MedicineService.archive(id, user);
     return NextResponse.json({ ok: true, data });
   } catch (err) {
     return handleAuthError(err);

@@ -185,3 +185,95 @@ export function TabLinks({
     </div>
   );
 }
+
+type NumberInputProps = Omit<
+  React.InputHTMLAttributes<HTMLInputElement>,
+  "type" | "value" | "onChange" | "min" | "max"
+> & {
+  value: number;
+  onValueChange: (next: number) => void;
+  min?: number;
+  max?: number;
+  integer?: boolean;
+  emptyValue?: number;
+  blankWhenZero?: boolean;
+};
+
+/**
+ * Controlled numeric input that lets users backspace completely and type decimals
+ * freely while focused, clamping to [min, max] on blur.
+ */
+export function NumberInput({
+  value,
+  onValueChange,
+  min,
+  max,
+  integer = false,
+  emptyValue,
+  blankWhenZero = false,
+  className = inputClass,
+  onFocus,
+  onBlur,
+  onWheel,
+  ...rest
+}: NumberInputProps) {
+  const formatDisplay = (n: number) => (blankWhenZero && n === 0 ? "" : String(n));
+  const [focused, setFocused] = React.useState(false);
+  const [text, setText] = React.useState(() => formatDisplay(value));
+
+  const displayed = focused ? text : formatDisplay(value);
+
+  function clamp(n: number): number {
+    let out = integer ? Math.round(n) : n;
+    if (min !== undefined) out = Math.max(min, out);
+    if (max !== undefined) out = Math.min(max, out);
+    return out;
+  }
+
+  return (
+    <input
+      {...rest}
+      type="text"
+      inputMode={integer ? "numeric" : "decimal"}
+      value={displayed}
+      onFocus={(e) => {
+        setText(formatDisplay(value));
+        setFocused(true);
+        onFocus?.(e);
+      }}
+      onWheel={(e) => {
+        e.currentTarget.blur();
+        onWheel?.(e);
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        const pattern = integer ? /^\d*$/ : /^\d*\.?\d*$/;
+        if (!pattern.test(raw)) return;
+        setText(raw);
+        if (raw === "" || raw === ".") {
+          onValueChange(emptyValue ?? min ?? 0);
+          return;
+        }
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) {
+          onValueChange(clamp(parsed));
+        }
+      }}
+      onBlur={(e) => {
+        setFocused(false);
+        const parsed = Number(text);
+        if (text.trim() === "" || text === "." || !Number.isFinite(parsed)) {
+          const fallback = clamp(emptyValue ?? min ?? 0);
+          onValueChange(fallback);
+          setText(formatDisplay(fallback));
+        } else {
+          const finalVal = clamp(parsed);
+          onValueChange(finalVal);
+          setText(formatDisplay(finalVal));
+        }
+        onBlur?.(e);
+      }}
+      className={className}
+    />
+  );
+}

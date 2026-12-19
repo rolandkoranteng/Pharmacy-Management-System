@@ -33,3 +33,18 @@ export async function PATCH(
     return handleAuthError(err);
   }
 }
+
+export async function DELETE(
+  _req: Request,
+  context: { params: Promise<{ id: string }> }
+) {
+  try {
+    const user = await getRequestSessionUser();
+    if (!user) throw new ServiceError("UNAUTHORIZED", "Authentication required.");
+    const { id } = await context.params;
+    const data = await SupplierService.delete(id, user);
+    return NextResponse.json({ ok: true, data });
+  } catch (err) {
+    return handleAuthError(err);
+  }
+}

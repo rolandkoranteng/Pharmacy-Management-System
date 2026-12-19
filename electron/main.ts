@@ -143,8 +143,16 @@ async function createMainWindow() {
 
   // Block any external window creation or navigation outside localhost
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  const allowedOrigin = new URL(resolvedBaseUrl).origin;
   mainWindow.webContents.on("will-navigate", (event, targetUrl) => {
-    if (!targetUrl.startsWith(resolvedBaseUrl)) {
+    // Compare full origins: a prefix check would also accept e.g. http://127.0.0.1:30001 for port 3000.
+    let targetOrigin = "";
+    try {
+      targetOrigin = new URL(targetUrl).origin;
+    } catch {
+      // unparseable URL: block
+    }
+    if (targetOrigin !== allowedOrigin) {
       event.preventDefault();
     }
   });
@@ -200,12 +208,21 @@ if (!singleInstance) {
     }
   });
 
-  app.on("will-quit", async () => {
+  // Electron does not await async quit handlers, so hold the quit until the database is closed cleanly.
+  let cleanedUp = false;
+  app.on("before-quit", (event) => {
+    if (cleanedUp) return;
+    event.preventDefault();
     BackupService.stopAutoBackupScheduler();
     if (nextServerProc) {
       nextServerProc.kill();
       nextServerProc = null;
     }
-    await disconnectPrisma();
+    disconnectPrisma()
+      .catch((err) => logStartup(`Error closing database on quit: ${String(err)}`))
+      .finally(() => {
+        cleanedUp = true;
+        app.quit();
+      });
   });
 }

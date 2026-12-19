@@ -15,6 +15,32 @@ import { recordAudit, requireRole, requireSession, ServiceError, type SessionUse
 
 let autoBackupTimer: NodeJS.Timeout | null = null;
 
+/** Automatic backups kept per folder; older ones are deleted. Manual backups are never pruned. */
+export const AUTO_BACKUP_KEEP = 48;
+/** Pre-restore safety snapshots kept. */
+export const SAFETY_BACKUP_KEEP = 10;
+
+/** Deletes all but the newest `keep` files in `dir` whose name starts with `prefix`. Never throws. */
+function pruneBackups(dir: string, prefix: string, keep: number): void {
+  try {
+    const files = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isFile() && d.name.startsWith(prefix) && d.name.endsWith(".db"))
+      .map((d) => d.name)
+      .sort() // names embed an ISO timestamp, so lexical order is chronological
+      .reverse();
+    for (const name of files.slice(keep)) {
+      try {
+        fs.unlinkSync(path.join(dir, name));
+      } catch {
+        // Ignore a file we cannot delete (e.g. locked); try again next time.
+      }
+    }
+  } catch {
+    // Folder unreadable: nothing to prune.
+  }
+}
+
 function sanitizeSqlitePathLiteral(filePath: string): string {
   return filePath.replace(/\\/g, "/").replace(/'/g, "''");
 }
@@ -39,6 +65,9 @@ export class BackupService {
     await prisma.$executeRawUnsafe(`VACUUM INTO '${sanitizeSqlitePathLiteral(destPath)}';`);
 
     const stat = fs.statSync(destPath);
+    if (isAuto) {
+      pruneBackups(dir, prefix, dir === path.resolve(path.join(resolveDefaultBackupDir(), "safety")) ? SAFETY_BACKUP_KEEP : AUTO_BACKUP_KEEP);
+    }
     if (actor) {
       await recordAudit(prisma, {
         userId: actor.id,
@@ -58,7 +87,12 @@ export class BackupService {
     };
   }
 
-  static async validateBackup(backupFilePath: string): Promise<{ valid: boolean; reason?: string }> {
+  static async validateBackup(
+    backupFilePath: string,
+    actorOverride?: SessionUser,
+    options: { skipAuth?: boolean } = {}
+  ): Promise<{ valid: boolean; reason?: string }> {
+    if (!options.skipAuth) requireRole(actorOverride ?? AuthenticationService.getSession(), ["ADMIN"]);
     const resolved = path.resolve(backupFilePath);
     if (!fs.existsSync(resolved)) {
       return { valid: false, reason: "Backup file does not exist." };
@@ -108,7 +142,7 @@ export class BackupService {
     const actor = requireRole(actorOverride ?? AuthenticationService.getSession(), ["ADMIN"]);
     const resolved = path.resolve(backupFilePath);
 
-    const validation = await this.validateBackup(resolved);
+    const validation = await this.validateBackup(resolved, actor, { skipAuth: true });
     if (!validation.valid) {
       throw new ServiceError("INVALID_BACKUP", validation.reason || "Invalid backup file.");
     }
@@ -118,17 +152,33 @@ export class BackupService {
     const safetyBackup = await this.createBackup(safetyDir, true);
 
     const activeDb = resolveDatabasePath();
+
+    // Stage the backup next to the live database first. If this copy fails, nothing has been touched.
+    const stagedPath = `${activeDb}.restore-${Date.now()}.tmp`;
+    fs.copyFileSync(resolved, stagedPath);
+
     await disconnectPrisma();
-
-    // Remove active WAL and SHM sidecar files before swapping
-    for (const suffix of ["", "-wal", "-shm"]) {
-      const target = `${activeDb}${suffix}`;
-      if (fs.existsSync(target)) {
-        fs.unlinkSync(target);
+    try {
+      // The safety backup above was taken with a WAL checkpoint, so the sidecars hold nothing we need.
+      for (const suffix of ["-wal", "-shm"]) {
+        const target = `${activeDb}${suffix}`;
+        if (fs.existsSync(target)) fs.unlinkSync(target);
       }
+      // Atomic replace: the live file is swapped in one step and is never missing.
+      fs.renameSync(stagedPath, activeDb);
+    } catch (err) {
+      try {
+        if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
+      } catch {
+        // ignore
+      }
+      await getPrisma(); // reconnect to the untouched live database
+      throw new ServiceError(
+        "RESTORE_FAILED",
+        `Could not replace the database file (it may be in use by another PharmaCare window or process). ` +
+          `Your current data is unchanged. Close other PharmaCare windows and try again. (${err instanceof Error ? err.message : String(err)})`
+      );
     }
-
-    fs.copyFileSync(resolved, activeDb);
 
     // Reconnect and ensure any newer migrations apply safely
     await initializeDatabase();
@@ -171,18 +221,34 @@ export class BackupService {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
+  /**
+   * Starts the auto-backup ticker. It re-reads settings every minute, so turning auto-backup on/off or
+   * changing its interval or folder takes effect without restarting the app, whichever process saved them.
+   */
   static async startAutoBackupScheduler() {
     this.stopAutoBackupScheduler();
-    const prisma = await getPrisma();
-    const settings = await prisma.pharmacySettings.findUnique({ where: { id: "default" } });
-    if (!settings?.autoBackupEnabled) return;
-
-    const intervalMs = Math.max(5, settings.autoBackupIntervalMinutes || 60) * 60 * 1000;
+    let lastAutoBackupAt = Date.now();
+    let running = false;
     autoBackupTimer = setInterval(() => {
-      void this.createBackup(settings.backupDirectory || undefined, true).catch(() => {
-        // Non-fatal background backup tick
-      });
-    }, intervalMs);
+      if (running) return;
+      running = true;
+      void (async () => {
+        const prisma = await getPrisma();
+        const settings = await prisma.pharmacySettings.findUnique({ where: { id: "default" } });
+        if (!settings?.autoBackupEnabled) return;
+        const intervalMs = Math.max(5, settings.autoBackupIntervalMinutes || 60) * 60 * 1000;
+        if (Date.now() - lastAutoBackupAt < intervalMs) return;
+        lastAutoBackupAt = Date.now();
+        // No directory passed: createBackup uses the current backup folder from settings.
+        await this.createBackup(undefined, true);
+      })()
+        .catch(() => {
+          // Non-fatal background backup tick
+        })
+        .finally(() => {
+          running = false;
+        });
+    }, 60 * 1000);
     autoBackupTimer.unref?.();
   }
 

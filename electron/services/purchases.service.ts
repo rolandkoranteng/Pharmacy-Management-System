@@ -1,7 +1,18 @@
 import { z } from "zod";
 import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
-import { buildCreatedAtRange, fromPesewas, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
+import {
+  buildCreatedAtRange,
+  fromPesewas,
+  nextDocumentNumber,
+  parseDateInput,
+  recordAudit,
+  requireRole,
+  requireSession,
+  ServiceError,
+  toPesewas,
+  type SessionUser,
+} from "./context";
 
 const CreatePurchaseSchema = z.object({
   supplierId: z.string().min(1),
@@ -250,8 +261,11 @@ export class PurchaseService {
         throw new ServiceError("INVALID_MEDICINE", "One or more selected medicines are unavailable or archived.");
       }
 
-      const count = await tx.purchase.count();
-      const invoiceNumber = `PO-${new Date().getFullYear()}-${String(count + 1).padStart(4, "0")}`;
+      const invoiceNumber = await nextDocumentNumber(
+        "PO",
+        () => tx.purchase.count(),
+        async (candidate) => !!(await tx.purchase.findUnique({ where: { invoiceNumber: candidate } }))
+      );
 
       const po = await tx.purchase.create({
         data: {
@@ -283,7 +297,8 @@ export class PurchaseService {
             amount: paidPesewas,
             paymentMethod: input.paymentMethod,
             reference: invoiceNumber,
-            status: paymentStatus === "Paid" ? "Paid" : "Outstanding",
+            // A deposit is money already paid to the supplier; the remaining balance is tracked on the PO.
+            status: "Paid",
           },
         });
       }
@@ -315,66 +330,92 @@ export class PurchaseService {
       });
       if (!po) throw new ServiceError("NOT_FOUND", "Purchase order not found.");
 
+      const now = new Date();
+      // Track received quantities locally so several receipt rows (or duplicate PO lines for the
+      // same medicine) are allocated correctly within this one transaction.
+      const lineState = po.items.map((i) => ({ ...i }));
+
       for (const rec of input.receivedItems) {
-        const line = po.items.find((i) => i.medicineId === rec.medicineId);
-        if (!line) continue;
+        const expiryDate = parseDateInput(rec.expiryDate, `Expiry date for batch ${rec.batchNumber}`);
+        if (expiryDate <= now) {
+          throw new ServiceError(
+            "EXPIRED_ON_RECEIPT",
+            `Batch ${rec.batchNumber} has expiry date ${rec.expiryDate}, which has already passed. Expired stock cannot be received.`
+          );
+        }
 
-        const nextReceived = Math.min(line.quantity, line.receivedQty + rec.qty);
-        const delta = nextReceived - line.receivedQty;
+        const medLines = lineState.filter((l) => l.medicineId === rec.medicineId);
+        if (medLines.length === 0) {
+          throw new ServiceError("INVALID_RECEIPT_ITEM", "A received item is not part of this purchase order.");
+        }
+
+        let toReceive = rec.qty;
+        let delta = 0;
+        for (const line of medLines) {
+          if (toReceive <= 0) break;
+          const take = Math.min(line.quantity - line.receivedQty, toReceive);
+          if (take <= 0) continue;
+          line.receivedQty += take;
+          toReceive -= take;
+          delta += take;
+          await tx.purchaseItem.update({
+            where: { id: line.id },
+            data: { receivedQty: line.receivedQty, batchNumber: rec.batchNumber, expiryDate },
+          });
+        }
         if (delta <= 0) continue;
-
-        await tx.purchaseItem.update({
-          where: { id: line.id },
-          data: {
-            receivedQty: nextReceived,
-            batchNumber: rec.batchNumber,
-            expiryDate: new Date(rec.expiryDate),
-          },
-        });
+        const pricingLine = medLines[0];
 
         const existingBatch = await tx.medicineBatch.findUnique({
           where: {
             medicineId_batchNumber: {
-              medicineId: line.medicineId,
+              medicineId: rec.medicineId,
               batchNumber: rec.batchNumber,
             },
           },
         });
 
         let batchId: string;
-        let prevQty = 0;
-        let newQty = delta;
+        let newQty: number;
 
         if (existingBatch) {
-          prevQty = existingBatch.quantity;
-          newQty = existingBatch.quantity + delta;
-          await tx.medicineBatch.update({
+          // Same batch number must mean the same manufacturing batch: never silently rewrite its expiry.
+          if (existingBatch.expiryDate.toISOString().slice(0, 10) !== expiryDate.toISOString().slice(0, 10)) {
+            throw new ServiceError(
+              "BATCH_EXPIRY_MISMATCH",
+              `Batch ${rec.batchNumber} already exists with expiry ${existingBatch.expiryDate.toISOString().slice(0, 10)}. ` +
+                `Check the expiry date or use a different batch number.`
+            );
+          }
+          const updated = await tx.medicineBatch.update({
             where: { id: existingBatch.id },
-            data: { quantity: newQty, expiryDate: new Date(rec.expiryDate) },
+            data: { quantity: { increment: delta } },
           });
           batchId = existingBatch.id;
+          newQty = updated.quantity;
         } else {
           const createdBatch = await tx.medicineBatch.create({
             data: {
-              medicineId: line.medicineId,
+              medicineId: rec.medicineId,
               batchNumber: rec.batchNumber,
-              expiryDate: new Date(rec.expiryDate),
+              expiryDate,
               quantity: delta,
-              costPrice: line.costPrice,
-              sellingPrice: line.medicine.sellingPrice,
+              costPrice: pricingLine.costPrice,
+              sellingPrice: pricingLine.medicine.sellingPrice,
               supplierId: po.supplierId,
             },
           });
           batchId = createdBatch.id;
+          newQty = delta;
         }
 
         await tx.stockMovement.create({
           data: {
-            medicineId: line.medicineId,
+            medicineId: rec.medicineId,
             batchId,
             movementType: "PURCHASE",
             quantity: delta,
-            previousQuantity: prevQty,
+            previousQuantity: newQty - delta,
             newQuantity: newQty,
             reference: po.invoiceNumber,
             reason: `Received ${po.invoiceNumber}`,

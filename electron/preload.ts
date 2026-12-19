@@ -25,6 +25,8 @@ const pharmaAPI = {
     create: (input: unknown) => invoke("medicines:create", input),
     update: (id: string, input: unknown) => invoke("medicines:update", id, input),
     archive: (id: string) => invoke("medicines:archive", id),
+    restore: (id: string) => invoke("medicines:restore", id),
+    deletePermanent: (id: string) => invoke("medicines:deletePermanent", id),
     getCategories: () => invoke("medicines:getCategories"),
     getCategoriesOverview: (query?: unknown) => invoke("medicines:getCategoriesOverview", query),
     createCategory: (input: unknown) => invoke("medicines:createCategory", input),
@@ -76,6 +78,7 @@ const pharmaAPI = {
     getById: (id: string) => invoke("suppliers:getById", id),
     create: (input: unknown) => invoke("suppliers:create", input),
     update: (id: string, input: unknown) => invoke("suppliers:update", id, input),
+    delete: (id: string) => invoke("suppliers:delete", id),
   },
   customers: {
     getAll: () => invoke("customers:getAll"),
@@ -84,6 +87,7 @@ const pharmaAPI = {
     getById: (id: string) => invoke("customers:getById", id),
     create: (input: unknown) => invoke("customers:create", input),
     update: (id: string, input: unknown) => invoke("customers:update", id, input),
+    delete: (id: string) => invoke("customers:delete", id),
   },
   prescriptions: {
     getAll: () => invoke("prescriptions:getAll"),
@@ -99,6 +103,8 @@ const pharmaAPI = {
     createExpense: (input: unknown) => invoke("accounting:createExpense", input),
     settleEntry: (compositeId: string, options?: unknown) => invoke("accounting:settleEntry", compositeId, options),
     deleteExpense: (compositeId: string) => invoke("accounting:deleteExpense", compositeId),
+    setOpeningBalances: (input: unknown) => invoke("accounting:setOpeningBalances", input),
+    transferFunds: (input: unknown) => invoke("accounting:transferFunds", input),
   },
   reports: {
     getDashboardStats: () => invoke("reports:getDashboardStats"),

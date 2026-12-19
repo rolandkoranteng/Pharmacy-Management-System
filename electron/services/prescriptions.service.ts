@@ -1,7 +1,16 @@
 import { z } from "zod";
 import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
-import { buildCreatedAtRange, fromPesewas, recordAudit, requireRole, requireSession, ServiceError, type SessionUser } from "./context";
+import {
+  buildCreatedAtRange,
+  fromPesewas,
+  nextDocumentNumber,
+  recordAudit,
+  requireRole,
+  requireSession,
+  ServiceError,
+  type SessionUser,
+} from "./context";
 import { SalesService } from "./sales.service";
 
 const CreatePrescriptionSchema = z.object({
@@ -338,8 +347,11 @@ export class PrescriptionService {
     const input = CreatePrescriptionSchema.parse(rawInput);
     const prisma = await getPrisma();
 
-    const count = await prisma.prescription.count();
-    const rxNumber = `RX-${new Date().getFullYear()}-${String(count + 1).padStart(4, "0")}`;
+    const rxNumber = await nextDocumentNumber(
+      "RX",
+      () => prisma.prescription.count(),
+      async (candidate) => !!(await prisma.prescription.findUnique({ where: { prescriptionNumber: candidate } }))
+    );
 
     const created = await prisma.prescription.create({
       data: {
@@ -387,31 +399,28 @@ export class PrescriptionService {
     const pending = rx.items.filter((i) => !i.dispensed);
     if (pending.length === 0) throw new ServiceError("ALREADY_DISPENSED", "Prescription already dispensed.");
 
-    const total = Number(
-      pending.reduce((sum, i) => sum + fromPesewas(i.medicine.sellingPrice) * i.quantity, 0).toFixed(2)
-    );
+    // Merge duplicate lines for the same medicine into one cart line.
+    const qtyByMed = new Map<string, number>();
+    for (const i of pending) qtyByMed.set(i.medicineId, (qtyByMed.get(i.medicineId) ?? 0) + i.quantity);
+
+    // createSale marks the prescription dispensed inside the same transaction as the stock deduction,
+    // and the idempotency key makes a double-click return the first sale instead of selling twice.
     const sale = await SalesService.createSale(
       {
+        idempotencyKey: `rx-dispense:${rx.id}:${rx.items.length - pending.length}`,
         customerId: rx.customerId,
         customerName: rx.customerName,
-        items: pending.map((i) => ({ medicineId: i.medicineId, quantity: i.quantity })),
+        items: Array.from(qtyByMed.entries()).map(([medicineId, quantity]) => ({ medicineId, quantity })),
         discount: 0,
-        paymentMethod,
-        amountPaid: total,
+        paymentMethod: paymentMethod || "Cash",
+        amountPaid: 0,
         prescriptionId: rx.id,
       },
-      actor
+      actor,
+      { payInFull: true }
     );
 
     await prisma.$transaction(async (tx) => {
-      await tx.prescriptionItem.updateMany({
-        where: { prescriptionId: rx.id },
-        data: { dispensed: true },
-      });
-      await tx.prescription.update({
-        where: { id: rx.id },
-        data: { status: "Dispensed" },
-      });
       await recordAudit(tx, {
         userId: actor.id,
         actorName: actor.fullName,

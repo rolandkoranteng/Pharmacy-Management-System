@@ -8,6 +8,7 @@ import {
   Boxes,
   CalendarClock,
   Package,
+  Pill,
   Plus,
   RefreshCw,
   Wallet,
@@ -34,6 +35,7 @@ type StockOverviewItem = {
   sku: string;
   category: string;
   unit: string;
+  imageUrl?: string;
   reorderLevel: number;
   costPrice: number;
   sellingPrice: number;
@@ -278,17 +280,32 @@ export default function InventoryOverviewPage() {
                 items.map((med) => (
                   <tr key={med.id} className="hover:bg-gray-50/60 dark:hover:bg-[#151b2b]/60">
                     <td className="p-3.5 pl-5">
-                      <Link
-                        href={`/dashboard/medicines/${med.id}`}
-                        className="font-semibold text-gray-900 dark:text-slate-100 hover:text-indigo-600"
-                      >
-                        {med.name}
-                      </Link>
-                      <p className="text-xs text-gray-400">
-                        <span className="font-mono">{med.sku}</span>
-                        {med.activeBatchCount > 0 ? ` · ${med.activeBatchCount} batch(es)` : " · No active stock"}
-                        {med.nextExpiryDate ? ` · Next exp ${formatDateShort(med.nextExpiryDate)}` : ""}
-                      </p>
+                      <div className="flex items-center gap-3">
+                        <div className="h-9 w-9 rounded-lg border-[0.5px] border-black/10 dark:border-white/10 bg-gray-50 dark:bg-[#151b2b] overflow-hidden flex items-center justify-center shrink-0">
+                          {med.imageUrl ? (
+                            <img
+                              src={med.imageUrl}
+                              alt={med.name}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <Pill className="h-4 w-4 text-gray-400" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <Link
+                            href={`/dashboard/medicines/${med.id}`}
+                            className="font-semibold text-gray-900 dark:text-slate-100 hover:text-indigo-600"
+                          >
+                            {med.name}
+                          </Link>
+                          <p className="text-xs text-gray-400">
+                            <span className="font-mono">{med.sku}</span>
+                            {med.activeBatchCount > 0 ? ` · ${med.activeBatchCount} batch(es)` : " · No active stock"}
+                            {med.nextExpiryDate ? ` · Next exp ${formatDateShort(med.nextExpiryDate)}` : ""}
+                          </p>
+                        </div>
+                      </div>
                     </td>
                     <td className="p-3.5 text-xs text-gray-600 dark:text-slate-300">{med.category}</td>
                     <td className="p-3.5">

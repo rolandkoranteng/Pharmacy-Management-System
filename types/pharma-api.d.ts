@@ -23,12 +23,12 @@ export interface PharmaDesktopAPI {
       password: string;
       pharmacyName?: string;
       rememberMe?: boolean;
-    }) => Promise<IpcResponse<DesktopUser & { recoveryKey: string; sessionToken: string }>>;
+    }) => Promise<IpcResponse<DesktopUser & { recoveryKey: string }>>;
     login: (input: {
       username: string;
       password: string;
       rememberMe?: boolean;
-    }) => Promise<IpcResponse<DesktopUser & { sessionToken: string }>>;
+    }) => Promise<IpcResponse<DesktopUser>>;
     logout: () => Promise<IpcResponse<{ ok: true }>>;
     getCurrentUser: () => Promise<IpcResponse<DesktopUser | null>>;
     requestPasswordReset: (input: {
@@ -58,6 +58,7 @@ export interface PharmaDesktopAPI {
       category?: string;
       stockStatus?: "all" | "in-stock" | "low-stock" | "out-of-stock";
       prescription?: "all" | "rx" | "otc";
+      status?: "active" | "archived" | "all";
       page?: number;
       pageSize?: number;
     }) => Promise<IpcResponse<any>>;
@@ -65,6 +66,8 @@ export interface PharmaDesktopAPI {
     create: (input: unknown) => Promise<IpcResponse<any>>;
     update: (id: string, input: unknown) => Promise<IpcResponse<any>>;
     archive: (id: string) => Promise<IpcResponse<{ ok: true; id: string }>>;
+    restore: (id: string) => Promise<IpcResponse<{ ok: true; id: string }>>;
+    deletePermanent: (id: string) => Promise<IpcResponse<{ ok: true; id: string }>>;
     getCategories: () => Promise<IpcResponse<any[]>>;
     getCategoriesOverview: (query?: {
       search?: string;
@@ -193,6 +196,7 @@ export interface PharmaDesktopAPI {
     getById: (id: string) => Promise<IpcResponse<any>>;
     create: (input: unknown) => Promise<IpcResponse<any>>;
     update: (id: string, input: unknown) => Promise<IpcResponse<any>>;
+    delete: (id: string) => Promise<IpcResponse<{ ok: true; id: string }>>;
   };
   customers: {
     getAll: () => Promise<IpcResponse<any[]>>;
@@ -216,6 +220,7 @@ export interface PharmaDesktopAPI {
     getById: (id: string) => Promise<IpcResponse<any>>;
     create: (input: unknown) => Promise<IpcResponse<any>>;
     update: (id: string, input: unknown) => Promise<IpcResponse<any>>;
+    delete: (id: string) => Promise<IpcResponse<{ ok: true; id: string }>>;
   };
   prescriptions: {
     getAll: () => Promise<IpcResponse<any[]>>;
@@ -257,6 +262,16 @@ export interface PharmaDesktopAPI {
       IpcResponse<{ ok: true; settledAmount?: number; remainingBalance?: number; status?: string }>
     >;
     deleteExpense: (compositeId: string) => Promise<IpcResponse<{ ok: true; id: string }>>;
+    setOpeningBalances: (input: {
+      balances: Array<{ paymentMethod: string; amount: number }>;
+      note?: string;
+    }) => Promise<IpcResponse<{ ok: true }>>;
+    transferFunds: (input: {
+      fromMethod: string;
+      toMethod: string;
+      amount: number;
+      note?: string;
+    }) => Promise<IpcResponse<{ ok: true; outflowId: string; inflowId: string }>>;
   };
   reports: {
     getDashboardStats: () => Promise<IpcResponse<any>>;

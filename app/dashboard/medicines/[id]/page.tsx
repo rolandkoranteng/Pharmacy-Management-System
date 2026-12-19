@@ -36,7 +36,13 @@ export default function MedicineDetailsPage({ params }: { params: Promise<{ id: 
   return (
     <div className="max-w-[1200px] mx-auto">
       <PageHeader
-        icon={<Pill className="h-5 w-5" />}
+        icon={
+          med.imageUrl ? (
+            <img src={med.imageUrl} alt={med.name} className="h-9 w-9 rounded-lg object-cover" />
+          ) : (
+            <Pill className="h-5 w-5" />
+          )
+        }
         title={med.name}
         description={`${med.genericName} · ${med.sku} · ${med.manufacturer}`}
         actions={
@@ -50,6 +56,24 @@ export default function MedicineDetailsPage({ params }: { params: Promise<{ id: 
           </>
         }
       />
+
+      {med.imageUrl && (
+        <div className={`${panelClass} p-4 mb-6 flex flex-wrap items-center gap-4`}>
+          <img
+            src={med.imageUrl}
+            alt={med.name}
+            className="h-24 w-24 rounded-xl object-cover border-[0.5px] border-black/10 dark:border-white/10 shrink-0"
+          />
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wide text-gray-400">Product Image</p>
+            <p className="text-sm font-medium text-gray-800 dark:text-slate-200 mt-0.5">{med.name}</p>
+            <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
+              {med.dosageForm} · {med.unit}
+              {med.description ? ` · ${med.description}` : ""}
+            </p>
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 mb-6">
         <div className={`${panelClass} p-4`}>

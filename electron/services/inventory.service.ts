@@ -2,6 +2,7 @@ import { z } from "zod";
 import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
 import { buildCreatedAtRange, fromPesewas, recordAudit, requireRole, requireSession, ServiceError, type SessionUser } from "./context";
+import { MedicineService } from "./medicines.service";
 
 const AdjustStockSchema = z.object({
   medicineId: z.string().min(1),
@@ -90,7 +91,7 @@ export class InventoryService {
     const prisma = await getPrisma();
     const now = new Date();
 
-    const [medicines, categories, settings, totalBatchesCount, totalMovementsCount] = await Promise.all([
+    const [medicines, categories, settings, totalBatchesCount, totalMovementsCount, imageMap] = await Promise.all([
       prisma.medicine.findMany({
         where: { isActive: true },
         include: { category: true, batches: { orderBy: { expiryDate: "asc" } } },
@@ -100,6 +101,7 @@ export class InventoryService {
       prisma.pharmacySettings.findUnique({ where: { id: "default" } }),
       prisma.medicineBatch.count(),
       prisma.stockMovement.count(),
+      MedicineService.readImageMap(prisma),
     ]);
 
     const expiryAlertDays = settings?.expiryAlertDays ?? 45;
@@ -145,6 +147,7 @@ export class InventoryService {
         sku: m.sku,
         category: m.category.name,
         unit: m.unit,
+        imageUrl: imageMap.get(m.id) ?? "",
         reorderLevel: m.reorderLevel,
         costPrice: fromPesewas(m.costPrice),
         sellingPrice: fromPesewas(m.sellingPrice),
@@ -746,10 +749,15 @@ export class InventoryService {
         throw new ServiceError("INSUFFICIENT_STOCK", `Cannot deduct ${Math.abs(input.delta)} from batch of ${batch.quantity}.`);
       }
 
-      const updated = await tx.medicineBatch.update({
-        where: { id: batch.id },
-        data: { quantity: nextQty },
+      // Atomic guarded update: a concurrent sale cannot push the batch below zero.
+      const guard = await tx.medicineBatch.updateMany({
+        where: { id: batch.id, quantity: input.delta < 0 ? { gte: -input.delta } : { gte: 0 } },
+        data: { quantity: { increment: input.delta } },
       });
+      if (guard.count !== 1) {
+        throw new ServiceError("STOCK_CHANGED", "Stock for this batch changed while adjusting. Please refresh and try again.");
+      }
+      const updated = await tx.medicineBatch.findUniqueOrThrow({ where: { id: batch.id } });
 
       await tx.stockMovement.create({
         data: {
@@ -757,8 +765,8 @@ export class InventoryService {
           batchId: batch.id,
           movementType: "ADJUSTMENT",
           quantity: input.delta,
-          previousQuantity: batch.quantity,
-          newQuantity: nextQty,
+          previousQuantity: updated.quantity - input.delta,
+          newQuantity: updated.quantity,
           reference: `ADJ-${Date.now().toString().slice(-5)}`,
           reason: input.reason,
           userId: actor.id,
@@ -771,7 +779,7 @@ export class InventoryService {
         action: "STOCK_ADJUSTMENT",
         entity: "MedicineBatch",
         entityId: batch.id,
-        details: `${batch.medicine.name} (${batch.batchNumber}): ${batch.quantity} -> ${nextQty} (${input.reason})`,
+        details: `${batch.medicine.name} (${batch.batchNumber}): ${updated.quantity - input.delta} -> ${updated.quantity} (${input.reason})`,
       });
 
       return updated;
