@@ -44,6 +44,9 @@ export function registerOperationsIpc(): void {
   registerIpc("accounting:deleteExpense", (compositeId: string) => ExpenseService.deleteExpense(compositeId));
   registerIpc("accounting:setOpeningBalances", (input: unknown) => ExpenseService.setOpeningBalances(input));
   registerIpc("accounting:transferFunds", (input: unknown) => ExpenseService.transferFunds(input));
+  registerIpc("accounting:closeCashDay", (input: unknown) => ExpenseService.closeCashDay(input));
+  registerIpc("accounting:adjustBalance", (input: unknown) => ExpenseService.adjustBalance(input));
+  registerIpc("accounting:updateCashDrawerSettings", (input: unknown) => ExpenseService.updateCashDrawerSettings(input));
 
   registerIpc("reports:getDashboardStats", () => ReportService.getDashboardStats());
   registerIpc("reports:getDashboardOverview", (query?: unknown) => ReportService.getDashboardOverview(query));

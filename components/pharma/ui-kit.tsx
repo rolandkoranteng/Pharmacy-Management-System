@@ -14,6 +14,20 @@ export function formatDateShort(dateStr: string) {
   return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 }
 
+/** Shows a batch expiry date; an empty date means the item does not expire. */
+export function formatExpiry(dateStr: string | null | undefined) {
+  return dateStr ? formatDateShort(dateStr) : "No expiry";
+}
+
+/** Stands in for the expiry date input of a product marked "does not expire". */
+export function NoExpiryField() {
+  return (
+    <div className="w-full h-10 px-3 flex items-center rounded-xl border-[0.5px] border-dashed border-black/15 dark:border-white/15 text-xs font-medium text-gray-500 dark:text-slate-400">
+      No expiry (product does not expire)
+    </div>
+  );
+}
+
 export const panelClass =
   "bg-white dark:bg-[#0f1117] rounded-xl border-[0.5px] border-black/5 dark:border-white/5 shadow-none";
 

@@ -31,7 +31,7 @@ type MovementRow = {
   sku: string;
   unit: string;
   batchNumber: string;
-  type: "sale" | "purchase" | "adjustment" | "return";
+  type: "sale" | "dispense" | "purchase" | "adjustment" | "return";
   quantityChange: number;
   previousQuantity: number;
   newQuantity: number;
@@ -67,7 +67,7 @@ export default function StockMovementsPage() {
   const [errorMsg, setErrorMsg] = useState("");
 
   const [search, setSearch] = useState("");
-  const [typeFilter, setTypeFilter] = useState<"all" | "sale" | "purchase" | "adjustment" | "return">("all");
+  const [typeFilter, setTypeFilter] = useState<"all" | "sale" | "dispense" | "purchase" | "adjustment" | "return">("all");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const [page, setPage] = useState(1);
@@ -203,13 +203,14 @@ export default function StockMovementsPage() {
             <select
               value={typeFilter}
               onChange={(e) => {
-                setTypeFilter(e.target.value as "all" | "sale" | "purchase" | "adjustment" | "return");
+                setTypeFilter(e.target.value as "all" | "sale" | "dispense" | "purchase" | "adjustment" | "return");
                 setPage(1);
               }}
               className={selectClass}
             >
               <option value="all">All Movement Types</option>
               <option value="sale">Sale</option>
+              <option value="dispense">Prescription Dispense</option>
               <option value="purchase">Purchase</option>
               <option value="return">Return</option>
               <option value="adjustment">Adjustment</option>

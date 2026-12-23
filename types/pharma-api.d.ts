@@ -65,6 +65,10 @@ export interface PharmaDesktopAPI {
     getById: (id: string) => Promise<IpcResponse<any>>;
     create: (input: unknown) => Promise<IpcResponse<any>>;
     update: (id: string, input: unknown) => Promise<IpcResponse<any>>;
+    changeBaseUnit: (
+      id: string,
+      input: { newUnit: string; perCurrentUnit: number; newSellingPrice: number }
+    ) => Promise<IpcResponse<any>>;
     archive: (id: string) => Promise<IpcResponse<{ ok: true; id: string }>>;
     restore: (id: string) => Promise<IpcResponse<{ ok: true; id: string }>>;
     deletePermanent: (id: string) => Promise<IpcResponse<{ ok: true; id: string }>>;
@@ -126,11 +130,17 @@ export interface PharmaDesktopAPI {
       search?: string;
       direction?: "all" | "increase" | "decrease";
     }) => Promise<IpcResponse<any>>;
-    adjustStock: (input: { medicineId: string; batchId: string; delta: number; reason: string }) => Promise<IpcResponse<any>>;
+    adjustStock: (input: {
+      medicineId: string;
+      batchId?: string;
+      newBatch?: { batchNumber?: string; expiryDate: string };
+      delta: number;
+      reason: string;
+    }) => Promise<IpcResponse<any>>;
     getMovements: () => Promise<IpcResponse<any[]>>;
     getMovementsCatalog: (query?: {
       search?: string;
-      type?: "all" | "sale" | "purchase" | "adjustment" | "return";
+      type?: "all" | "sale" | "dispense" | "purchase" | "adjustment" | "return";
       dateFrom?: string;
       dateTo?: string;
       page?: number;
@@ -272,6 +282,31 @@ export interface PharmaDesktopAPI {
       amount: number;
       note?: string;
     }) => Promise<IpcResponse<{ ok: true; outflowId: string; inflowId: string }>>;
+    closeCashDay: (input: {
+      date: string;
+      counted?: number | null;
+      floatLeft: number;
+      note?: string;
+    }) => Promise<IpcResponse<{ date: string; counted: number | null; floatLeft: number }>>;
+    adjustBalance: (input: {
+      paymentMethod: string;
+      actualBalance: number;
+      reason: "owner-deposit" | "owner-withdrawal" | "charges" | "interest" | "correction";
+      note?: string;
+    }) => Promise<
+      IpcResponse<{
+        id: string;
+        paymentMethod: string;
+        previousBalance: number;
+        newBalance: number;
+        difference: number;
+        category: string;
+      }>
+    >;
+    updateCashDrawerSettings: (input: {
+      enabled: boolean;
+      defaultFloat: number;
+    }) => Promise<IpcResponse<{ enabled: boolean; since: string | null; defaultFloat: number }>>;
   };
   reports: {
     getDashboardStats: () => Promise<IpcResponse<any>>;

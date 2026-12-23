@@ -10,6 +10,7 @@ import {
   formatDateShort,
   formatMoney,
   inputClass,
+  NoExpiryField,
   panelClass,
   primaryBtnClass,
   secondaryBtnClass,
@@ -29,11 +30,15 @@ type PurchaseDetail = {
   items: Array<{
     medicineId: string;
     medicineName: string;
+    unitName?: string;
+    unitSize?: number;
     orderedQty: number;
     receivedQty: number;
     unitCost: number;
     batchNumber?: string;
     expiryDate?: string;
+    /** The product does not expire: received stock gets no expiry date. */
+    noExpiry?: boolean;
   }>;
 };
 
@@ -87,6 +92,14 @@ export default function PurchaseDetailsPage({ params }: { params: Promise<{ id: 
     if (!po || !canReceive || receiving) return;
     setErrorMsg("");
     setDoneMsg("");
+    // The expiry date is mandatory, except for products marked "does not expire".
+    const missingExpiry = po.items.filter(
+      (i) => i.receivedQty < i.orderedQty && !i.noExpiry && !batchMap[i.medicineId]?.expiryDate
+    );
+    if (missingExpiry.length > 0) {
+      setErrorMsg(`Enter the expiry date for: ${missingExpiry.map((i) => i.medicineName).join(", ")}.`);
+      return;
+    }
     setReceiving(true);
     try {
       const receivedItems = po.items
@@ -95,7 +108,7 @@ export default function PurchaseDetailsPage({ params }: { params: Promise<{ id: 
           medicineId: i.medicineId,
           qty: i.orderedQty - i.receivedQty,
           batchNumber: batchMap[i.medicineId]?.batchNumber?.trim() || `BAT-${po.poNumber.slice(-4)}-${idx + 1}`,
-          expiryDate: batchMap[i.medicineId]?.expiryDate || "2028-06-30",
+          expiryDate: i.noExpiry ? "" : batchMap[i.medicineId]?.expiryDate ?? "",
         }));
 
       const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
@@ -212,7 +225,11 @@ export default function PurchaseDetailsPage({ params }: { params: Promise<{ id: 
                 <div className="md:col-span-5">
                   <p className="text-sm font-semibold text-gray-900 dark:text-slate-100">{item.medicineName}</p>
                   <p className="text-xs text-gray-500">
-                    Ordered {item.orderedQty} · Received {item.receivedQty} · Cost {formatMoney(item.unitCost, cur)}
+                    Ordered {item.orderedQty}
+                    {item.unitName ? ` ${item.unitName}` : ""} · Received {item.receivedQty} · Cost{" "}
+                    {formatMoney(item.unitCost, cur)}
+                    {item.unitName ? ` / ${item.unitName}` : ""}
+                    {item.unitSize && item.unitSize > 1 ? ` (${item.unitSize} per ${item.unitName})` : ""}
                   </p>
                 </div>
                 {pending > 0 ? (
@@ -226,7 +243,7 @@ export default function PurchaseDetailsPage({ params }: { params: Promise<{ id: 
                             ...prev,
                             [item.medicineId]: {
                               batchNumber: e.target.value,
-                              expiryDate: prev[item.medicineId]?.expiryDate ?? "2028-06-30",
+                              expiryDate: prev[item.medicineId]?.expiryDate ?? "",
                             },
                           }))
                         }
@@ -234,9 +251,14 @@ export default function PurchaseDetailsPage({ params }: { params: Promise<{ id: 
                       />
                     </div>
                     <div className="md:col-span-3">
+                      {item.noExpiry ? (
+                        <NoExpiryField />
+                      ) : (
                       <input
                         type="date"
-                        value={batchMap[item.medicineId]?.expiryDate ?? "2028-06-30"}
+                        required
+                        aria-label="Expiry date"
+                        value={batchMap[item.medicineId]?.expiryDate ?? ""}
                         onChange={(e) =>
                           setBatchMap((prev) => ({
                             ...prev,
@@ -248,12 +270,16 @@ export default function PurchaseDetailsPage({ params }: { params: Promise<{ id: 
                         }
                         className={inputClass}
                       />
+                      )}
                     </div>
-                    <div className="md:col-span-1 text-right text-xs font-semibold text-amber-600">+{pending}</div>
+                    <div className="md:col-span-1 text-right text-xs font-semibold text-amber-600">
+                      +{pending}
+                      {item.unitName ? ` ${item.unitName}` : ""}
+                    </div>
                   </>
                 ) : (
                   <div className="md:col-span-7 flex items-center justify-between text-xs text-gray-500">
-                    <span>Batch {item.batchNumber} · Exp {item.expiryDate}</span>
+                    <span>Batch {item.batchNumber} · {item.expiryDate ? `Exp ${item.expiryDate}` : "No expiry"}</span>
                     <StatusBadge label="Received" tone="success" />
                   </div>
                 )}

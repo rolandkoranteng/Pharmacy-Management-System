@@ -6,6 +6,8 @@ import {
   AlertCircle,
   ArrowLeftRight,
   CheckCircle2,
+  Lock,
+  Scale,
   Download,
   Landmark,
   Plus,
@@ -52,12 +54,59 @@ type AccountingRow = {
 
 type PaymentBreakdownRow = {
   method: string;
+  /** The balance today, whatever the date filter. */
+  currentBalance?: number;
+  /** Balance before the selected period starts (0 with no start date). */
+  startBalance?: number;
   openingBalance?: number;
   collectedInflow: number;
   settledOutflow: number;
   outstandingAmount: number;
   netSettled: number;
   transactionCount: number;
+  /** Cash with the daily drawer on: netSettled is what is in the drawer. */
+  drawerMode?: boolean;
+  /** Cash taken out at the close of days in the period. */
+  takenOut?: number;
+  /** Cash short (positive) or over (negative) on counted days in the period. */
+  shortage?: number;
+};
+
+type AdjustReason = "owner-deposit" | "owner-withdrawal" | "charges" | "interest" | "correction";
+
+/** Why an account's real balance differs from the system; `up` = which direction it fits (null = either). */
+const ADJUST_REASONS: Array<{ value: AdjustReason; label: string; hint: string; up: boolean | null }> = [
+  { value: "owner-deposit", label: "Owner put money in", hint: "Not income: Profit & Loss unchanged", up: true },
+  { value: "interest", label: "Interest received", hint: "Counted as income in Profit & Loss", up: true },
+  { value: "owner-withdrawal", label: "Owner took money out", hint: "Not an expense: Profit & Loss unchanged", up: false },
+  { value: "charges", label: "Bank / MoMo charges", hint: "Counted as an expense in Profit & Loss", up: false },
+  { value: "correction", label: "Correction / not sure", hint: "Profit & Loss unchanged; marked for review", up: null },
+];
+
+type CashDayData = {
+  date: string;
+  start: number;
+  cashIn: number;
+  cashOut: number;
+  expected: number;
+  expectedNow: number;
+  afterClose: number;
+  closed: boolean;
+  closedByHand: boolean;
+  counted: number | null;
+  floatLeft: number;
+  takenOut: number;
+  shortage: number;
+  note: string;
+  end: number;
+};
+
+type CashDrawerData = {
+  enabled: boolean;
+  since: string | null;
+  defaultFloat: number;
+  today: CashDayData | null;
+  recentDays: CashDayData[];
 };
 
 type ProfitLossData = {
@@ -92,6 +141,7 @@ type AccountingPayload = {
   paymentMethods: string[];
   filterPaymentMethods?: string[];
   paymentBreakdown?: PaymentBreakdownRow[];
+  cashDrawer?: CashDrawerData;
   summary: {
     totalIncome: number;
     incomeCount: number;
@@ -117,6 +167,8 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
   const { db, currentUser, hydrated, refreshFromBackend } = usePharma();
   const canManage = currentUser?.role === "ADMIN" || currentUser?.role === "PHARMACIST";
   const isAdmin = currentUser?.role === "ADMIN";
+  // Closing the till is everyday work, so cashiers can do it; changing how the drawer works is not.
+  const canCloseDay = canManage || currentUser?.role === "CASHIER";
 
   const [payload, setPayload] = useState<AccountingPayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -157,6 +209,23 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
   const [transferAmount, setTransferAmount] = useState("");
   const [transferNote, setTransferNote] = useState("");
   const [savingTransfer, setSavingTransfer] = useState(false);
+
+  const [showAdjustModal, setShowAdjustModal] = useState(false);
+  const [adjustMethod, setAdjustMethod] = useState("Cash");
+  const [adjustActual, setAdjustActual] = useState("");
+  const [adjustReason, setAdjustReason] = useState<AdjustReason>("correction");
+  const [adjustNote, setAdjustNote] = useState("");
+  const [savingAdjust, setSavingAdjust] = useState(false);
+
+  const [showDrawerModal, setShowDrawerModal] = useState(false);
+  const [closeDate, setCloseDate] = useState("");
+  const [countedInput, setCountedInput] = useState("");
+  const [floatInput, setFloatInput] = useState("0");
+  const [closeNote, setCloseNote] = useState("");
+  const [savingClose, setSavingClose] = useState(false);
+  const [drawerEnabledInput, setDrawerEnabledInput] = useState(true);
+  const [defaultFloatInput, setDefaultFloatInput] = useState("0");
+  const [savingDrawerSettings, setSavingDrawerSettings] = useState(false);
 
   const queryType: "all" | "income" | "expense" =
     mode === "income" ? "income" : mode === "expenses" ? "expense" : typeFilter;
@@ -462,6 +531,141 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
     }
   }
 
+  const adjustCard = (payload?.paymentBreakdown ?? []).find((c) => c.method === adjustMethod);
+  const adjustCurrent = adjustCard?.currentBalance ?? 0;
+  const adjustDiff =
+    adjustActual.trim() === "" || !Number.isFinite(Number(adjustActual))
+      ? null
+      : Number((Number(adjustActual) - adjustCurrent).toFixed(2));
+  const adjustReasons = ADJUST_REASONS.filter(
+    (r) => r.up === null || adjustDiff === null || adjustDiff === 0 || r.up === adjustDiff > 0
+  );
+
+  function openAdjustModal() {
+    setErrorMsg("");
+    setDoneMsg("");
+    const methods = payload?.paymentMethods ?? [];
+    setAdjustMethod(methodFilter !== "All" && methods.includes(methodFilter) ? methodFilter : methods[0] || "Cash");
+    setAdjustActual("");
+    setAdjustReason("correction");
+    setAdjustNote("");
+    setShowAdjustModal(true);
+  }
+
+  async function handleAdjustBalance(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canManage || savingAdjust) return;
+    if (adjustDiff === null) {
+      setErrorMsg("Enter the actual balance shown on your statement or app.");
+      return;
+    }
+    if (adjustDiff === 0) {
+      setErrorMsg(`${adjustMethod} already matches. Nothing to adjust.`);
+      return;
+    }
+    setErrorMsg("");
+    setSavingAdjust(true);
+    try {
+      const body = { paymentMethod: adjustMethod, actualBalance: Number(adjustActual), reason: adjustReason, note: adjustNote.trim() };
+      const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
+      await postAccounting("adjust-balance", body, api ? () => api.accounting.adjustBalance(body) : undefined);
+      setShowAdjustModal(false);
+      setDoneMsg(`${adjustMethod} adjusted to ${formatMoney(Number(adjustActual), cur)}.`);
+      await Promise.all([loadAccounting(), refreshFromBackend()]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to adjust the balance.");
+    } finally {
+      setSavingAdjust(false);
+    }
+  }
+
+  const cashDrawer = payload?.cashDrawer;
+  const closeDay = cashDrawer?.recentDays.find((d) => d.date === closeDate) ?? null;
+
+  function selectCloseDay(date: string) {
+    setCloseDate(date);
+    const day = cashDrawer?.recentDays.find((d) => d.date === date);
+    setCountedInput(day?.counted !== null && day?.counted !== undefined ? String(day.counted) : "");
+    setFloatInput(String(day?.closedByHand ? day.floatLeft : cashDrawer?.defaultFloat ?? 0));
+    setCloseNote(day?.note ?? "");
+  }
+
+  function openDrawerModal() {
+    setErrorMsg("");
+    setDoneMsg("");
+    setDrawerEnabledInput(cashDrawer?.enabled ?? true);
+    setDefaultFloatInput(String(cashDrawer?.defaultFloat ?? 0));
+    if (cashDrawer?.enabled) selectCloseDay(cashDrawer.today?.date ?? cashDrawer.recentDays[0]?.date ?? "");
+    setShowDrawerModal(true);
+  }
+
+  async function postAccounting(action: string, body: Record<string, unknown>, desktopCall?: () => Promise<{ ok: boolean; error?: string }>) {
+    if (desktopCall) {
+      const res = await desktopCall();
+      if (!res.ok) throw new Error(res.error);
+      return;
+    }
+    const res = await fetch("/api/accounting", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, ...body }),
+    });
+    const json = await res.json();
+    if (!json.ok) throw new Error(json.error || "Request failed.");
+  }
+
+  async function handleCloseDay(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canCloseDay || savingClose || !closeDay) return;
+    const counted = countedInput.trim() === "" ? null : Number(countedInput);
+    const floatLeft = Number(floatInput) || 0;
+    if (counted !== null && (!Number.isFinite(counted) || counted < 0)) {
+      setErrorMsg("Enter the cash you counted, or leave it blank.");
+      return;
+    }
+    if (floatLeft < 0) {
+      setErrorMsg("The float cannot be negative.");
+      return;
+    }
+    setErrorMsg("");
+    setSavingClose(true);
+    try {
+      const body = { date: closeDay.date, counted, floatLeft, note: closeNote.trim() };
+      const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
+      await postAccounting("close-cash-day", body, api ? () => api.accounting.closeCashDay(body) : undefined);
+      setShowDrawerModal(false);
+      setDoneMsg(`Cash drawer closed for ${closeDay.date}.`);
+      await loadAccounting();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to close the day.");
+    } finally {
+      setSavingClose(false);
+    }
+  }
+
+  async function handleSaveDrawerSettings() {
+    if (!canManage || savingDrawerSettings) return;
+    const defaultFloat = Number(defaultFloatInput) || 0;
+    if (defaultFloat < 0) {
+      setErrorMsg("The float cannot be negative.");
+      return;
+    }
+    setErrorMsg("");
+    setSavingDrawerSettings(true);
+    try {
+      const body = { enabled: drawerEnabledInput, defaultFloat };
+      const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
+      await postAccounting("cash-drawer-settings", body, api ? () => api.accounting.updateCashDrawerSettings(body) : undefined);
+      setShowDrawerModal(false);
+      setDoneMsg(drawerEnabledInput ? "Cash now starts at zero each day." : "Cash now keeps a running balance.");
+      await loadAccounting();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to save cash drawer settings.");
+    } finally {
+      setSavingDrawerSettings(false);
+    }
+  }
+
   const summary = payload?.summary;
   const pl = payload?.profitLoss;
   const visibleEntries = payload?.entries ?? [];
@@ -709,9 +913,25 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
             <h2 className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">
               Account Balances &amp; Channel Reconciliation (SQLite)
             </h2>
+            <p className="w-full order-last text-[11px] text-gray-400 dark:text-slate-500 -mt-1">
+              {dateTo
+                ? `Balance at the end of ${dateFrom === dateTo ? dateTo : `${dateFrom || "the start"} to ${dateTo}`}`
+                : "Current balance"}
+              {dateFrom ? "; money in/out and transactions for the selected period" : "; money in/out for all time"}.
+              {cashDrawer?.enabled ? " Cash starts at zero each day: what is left at closing counts as taken out." : ""} Search,
+              type, category and status filter the ledger only.
+            </p>
             <div className="flex flex-wrap items-center gap-2">
+              {(cashDrawer?.enabled ? canCloseDay : canManage) && (
+                <button type="button" onClick={openDrawerModal} className={secondaryBtnClass}>
+                  <Lock className="h-3.5 w-3.5" /> {cashDrawer?.enabled ? "Close Day" : "Cash Drawer Settings"}
+                </button>
+              )}
               {canManage && (
                 <>
+                  <button type="button" onClick={openAdjustModal} className={secondaryBtnClass}>
+                    <Scale className="h-3.5 w-3.5" /> Adjust Balance
+                  </button>
                   <button
                     type="button"
                     onClick={openOpeningBalancesModal}
@@ -745,6 +965,7 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
             {paymentBreakdown.map((ch) => {
               const isSelected = methodFilter === ch.method;
               const openBal = ch.openingBalance ?? 0;
+              const startBal = ch.startBalance ?? 0;
               return (
                 <button
                   key={ch.method}
@@ -757,7 +978,10 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
                   }`}
                 >
                   <div className="flex items-center justify-between mb-1">
-                    <span className="text-xs font-semibold text-gray-800 dark:text-slate-200">{ch.method}</span>
+                    <span className="text-xs font-semibold text-gray-800 dark:text-slate-200">
+                      {ch.method}
+                      {ch.drawerMode && <span className="font-normal text-gray-400"> · in drawer</span>}
+                    </span>
                     <span className="text-[11px] text-gray-400">{ch.transactionCount} txn(s)</span>
                   </div>
                   <p
@@ -767,6 +991,11 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
                   >
                     {formatMoney(ch.netSettled, cur)}
                   </p>
+                  {dateFrom && (
+                    <p className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                      Start of period: {formatMoney(startBal, cur)}
+                    </p>
+                  )}
                   {openBal > 0 && (
                     <p className="text-[11px] text-indigo-600 dark:text-indigo-400 mt-0.5 tabular-nums">
                       Opening: {formatMoney(openBal, cur)}
@@ -778,6 +1007,22 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
                     </span>
                     <span className="text-red-500">- {formatMoney(ch.settledOutflow, cur)}</span>
                   </div>
+                  {ch.drawerMode && (
+                    <p className="mt-1 text-[11px] text-gray-500 dark:text-slate-400 tabular-nums">
+                      Taken out at close: {formatMoney(ch.takenOut ?? 0, cur)}
+                    </p>
+                  )}
+                  {ch.drawerMode && (ch.shortage ?? 0) !== 0 && (
+                    <p
+                      className={`text-[11px] font-semibold tabular-nums ${
+                        (ch.shortage ?? 0) > 0 ? "text-red-500" : "text-emerald-600 dark:text-emerald-400"
+                      }`}
+                    >
+                      {(ch.shortage ?? 0) > 0
+                        ? `Cash short: ${formatMoney(ch.shortage ?? 0, cur)}`
+                        : `Cash over: ${formatMoney(Math.abs(ch.shortage ?? 0), cur)}`}
+                    </p>
+                  )}
                 </button>
               );
             })}
@@ -1567,6 +1812,313 @@ export function AccountingView({ mode }: { mode: AccountingMode }) {
               </button>
               <button type="submit" disabled={savingTransfer} className={primaryBtnClass}>
                 {savingTransfer ? "Transferring..." : "Confirm Transfer"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showDrawerModal && (
+        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className={`${panelClass} w-full max-w-lg p-6 flex flex-col gap-4 shadow-2xl max-h-[90vh] overflow-y-auto`}>
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-gray-900 dark:text-slate-100">
+                  {cashDrawer?.enabled ? "Close the Cash Drawer" : "Cash Drawer Settings"}
+                </h3>
+                <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
+                  {cashDrawer?.enabled
+                    ? "Days close automatically: all cash above the float counts as taken out. Close a day here to record what you counted or leave a different float."
+                    : "Cash keeps a running balance. Turn on the daily drawer if you empty it every evening."}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDrawerModal(false)}
+                className="p-1 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {cashDrawer?.enabled && (
+              <form onSubmit={(e) => void handleCloseDay(e)} className="flex flex-col gap-3">
+                <div>
+                  <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">Day</label>
+                  <select value={closeDate} onChange={(e) => selectCloseDay(e.target.value)} className={`${selectClass} w-full`}>
+                    {cashDrawer.recentDays.map((d) => (
+                      <option key={d.date} value={d.date}>
+                        {d.date === cashDrawer.today?.date ? `Today (${d.date})` : d.date}
+                        {d.closedByHand ? " · closed" : d.closed ? " · closed automatically" : " · open"}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {closeDay && (
+                  <div className="rounded-xl bg-gray-50 dark:bg-[#151b2b] p-3 text-xs grid grid-cols-2 gap-y-1 tabular-nums">
+                    <span className="text-gray-500 dark:text-slate-400">Started the day with</span>
+                    <span className="text-right">{formatMoney(closeDay.start, cur)}</span>
+                    <span className="text-gray-500 dark:text-slate-400">Cash received</span>
+                    <span className="text-right text-emerald-600">+ {formatMoney(closeDay.cashIn, cur)}</span>
+                    <span className="text-gray-500 dark:text-slate-400">Cash paid out</span>
+                    <span className="text-right text-red-500">- {formatMoney(closeDay.cashOut, cur)}</span>
+                    <span className="font-semibold text-gray-800 dark:text-slate-200">Expected in drawer</span>
+                    <span className="text-right font-semibold">{formatMoney(closeDay.expectedNow, cur)}</span>
+                    {closeDay.closedByHand && closeDay.afterClose !== 0 && (
+                      <span className="col-span-2 text-[11px] text-amber-600 dark:text-amber-400">
+                        Includes {formatMoney(closeDay.afterClose, cur)} recorded after this day was last closed.
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
+                      Cash counted (optional)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      onWheel={(e) => e.currentTarget.blur()}
+                      value={countedInput}
+                      onChange={(e) => setCountedInput(e.target.value)}
+                      placeholder={closeDay ? `Blank = ${closeDay.expectedNow.toFixed(2)}` : ""}
+                      className={inputClass}
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
+                      Leave in drawer for tomorrow
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      onWheel={(e) => e.currentTarget.blur()}
+                      value={floatInput}
+                      onChange={(e) => setFloatInput(e.target.value)}
+                      className={inputClass}
+                    />
+                  </div>
+                </div>
+
+                {closeDay &&
+                  (() => {
+                    const counted = countedInput.trim() === "" ? null : Number(countedInput) || 0;
+                    const actual = counted ?? closeDay.expectedNow;
+                    const floatLeft = Math.min(Number(floatInput) || 0, Math.max(0, actual));
+                    const taken = Math.max(0, actual - floatLeft);
+                    const diff = counted === null ? 0 : closeDay.expectedNow - counted;
+                    return (
+                      <div className="rounded-xl border-[0.5px] border-black/10 dark:border-white/10 p-3 text-xs flex flex-col gap-1 tabular-nums">
+                        <div className="flex justify-between">
+                          <span className="text-gray-500 dark:text-slate-400">Taken out</span>
+                          <span className="font-semibold">{formatMoney(taken, cur)}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-gray-500 dark:text-slate-400">Left for tomorrow</span>
+                          <span>{formatMoney(floatLeft, cur)}</span>
+                        </div>
+                        {diff !== 0 && (
+                          <div className={`flex justify-between font-semibold ${diff > 0 ? "text-red-500" : "text-emerald-600"}`}>
+                            <span>{diff > 0 ? "Cash short" : "Cash over"}</span>
+                            <span>{formatMoney(Math.abs(diff), cur)}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                <div>
+                  <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">Note (optional)</label>
+                  <input
+                    value={closeNote}
+                    onChange={(e) => setCloseNote(e.target.value)}
+                    placeholder="e.g. Banked at GCB, or owner took cash"
+                    className={inputClass}
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setShowDrawerModal(false)} className={secondaryBtnClass}>
+                    Cancel
+                  </button>
+                  <button type="submit" disabled={savingClose || !closeDay} className={primaryBtnClass}>
+                    <Lock className="h-4 w-4" /> {savingClose ? "Closing..." : "Close Day"}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {canManage && (
+              <div
+                className={`flex flex-col gap-3 ${
+                  cashDrawer?.enabled ? "pt-4 border-t-[0.5px] border-black/10 dark:border-white/10" : ""
+                }`}
+              >
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">Settings</h4>
+                <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={drawerEnabledInput}
+                    onChange={(e) => setDrawerEnabledInput(e.target.checked)}
+                    className="accent-indigo-600 w-4 h-4"
+                  />
+                  Cash starts at zero each day
+                </label>
+                <p className="text-[11px] text-gray-500 dark:text-slate-400 -mt-2">
+                  Only Cash resets. Bank, Mobile Money and Card keep running balances.
+                  {!cashDrawer?.enabled && " Takes effect from today; earlier days are not changed."}
+                </p>
+                {drawerEnabledInput && (
+                  <div>
+                    <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
+                      Default amount left in the drawer each night ({cur})
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      onWheel={(e) => e.currentTarget.blur()}
+                      value={defaultFloatInput}
+                      onChange={(e) => setDefaultFloatInput(e.target.value)}
+                      className={inputClass}
+                    />
+                  </div>
+                )}
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={savingDrawerSettings}
+                    onClick={() => void handleSaveDrawerSettings()}
+                    className={secondaryBtnClass}
+                  >
+                    {savingDrawerSettings ? "Saving..." : "Save Settings"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {showAdjustModal && (
+        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleAdjustBalance(e)}
+            className={`${panelClass} w-full max-w-md p-6 flex flex-col gap-4 shadow-2xl max-h-[90vh] overflow-y-auto`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-gray-900 dark:text-slate-100">Adjust Balance</h3>
+                <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
+                  Enter the real balance from your bank statement, MoMo app or cash count. The difference is recorded with
+                  the reason you choose.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAdjustModal(false)}
+                className="p-1 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">Account</label>
+                <select value={adjustMethod} onChange={(e) => setAdjustMethod(e.target.value)} className={`${selectClass} w-full`}>
+                  {paymentMethods.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
+                  Actual balance now ({cur})
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  autoFocus
+                  onWheel={(e) => e.currentTarget.blur()}
+                  value={adjustActual}
+                  onChange={(e) => setAdjustActual(e.target.value)}
+                  placeholder="e.g. 1250.00"
+                  className={inputClass}
+                />
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-gray-50 dark:bg-[#151b2b] p-3 text-xs grid grid-cols-2 gap-y-1 tabular-nums">
+              <span className="text-gray-500 dark:text-slate-400">System balance</span>
+              <span className="text-right">{formatMoney(adjustCurrent, cur)}</span>
+              <span className="text-gray-500 dark:text-slate-400">Actual balance</span>
+              <span className="text-right">{adjustDiff === null ? "—" : formatMoney(Number(adjustActual), cur)}</span>
+              <span className="font-semibold text-gray-800 dark:text-slate-200">Difference</span>
+              <span
+                className={`text-right font-semibold ${
+                  adjustDiff === null || adjustDiff === 0 ? "" : adjustDiff > 0 ? "text-emerald-600" : "text-red-500"
+                }`}
+              >
+                {adjustDiff === null ? "—" : `${adjustDiff > 0 ? "+" : adjustDiff < 0 ? "−" : ""}${formatMoney(Math.abs(adjustDiff), cur)}`}
+              </span>
+            </div>
+
+            <div>
+              <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1.5 block">Reason for the difference</label>
+              <div className="flex flex-col gap-1.5">
+                {adjustReasons.map((r) => (
+                  <label
+                    key={r.value}
+                    className={`flex items-start gap-2.5 rounded-lg border-[0.5px] p-2.5 cursor-pointer ${
+                      adjustReason === r.value
+                        ? "border-indigo-400 bg-indigo-50/60 dark:bg-indigo-500/10"
+                        : "border-black/10 dark:border-white/10"
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="adjust-reason"
+                      checked={adjustReason === r.value}
+                      onChange={() => setAdjustReason(r.value)}
+                      className="accent-indigo-600 mt-0.5"
+                    />
+                    <span>
+                      <span className="block text-sm text-gray-800 dark:text-slate-200">{r.label}</span>
+                      <span className="block text-[11px] text-gray-500 dark:text-slate-400">{r.hint}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">Note (optional)</label>
+              <input
+                value={adjustNote}
+                onChange={(e) => setAdjustNote(e.target.value)}
+                placeholder="e.g. Paid supplier from MoMo on 20 Dec"
+                className={inputClass}
+              />
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setShowAdjustModal(false)} className={secondaryBtnClass}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingAdjust || adjustDiff === null || adjustDiff === 0 || !adjustReasons.some((r) => r.value === adjustReason)}
+                className={primaryBtnClass}
+              >
+                <Scale className="h-4 w-4" /> {savingAdjust ? "Saving..." : "Adjust Balance"}
               </button>
             </div>
           </form>

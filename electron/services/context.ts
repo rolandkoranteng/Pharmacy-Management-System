@@ -77,6 +77,27 @@ export function parseDateInput(value: string, label = "Date"): Date {
 }
 
 /**
+ * Batches of medicines marked "does not expire" (Medicine.noExpiry, e.g. medical supplies) are stored with
+ * this far-future expiry date. Every "is it expired / expiring?" check and FEFO ordering then treat them
+ * correctly without special cases; output converts it to "" (shown as "No expiry").
+ */
+export const NO_EXPIRY_DATE = new Date("9999-12-31T00:00:00.000Z");
+
+export function hasExpiry(d: Date): boolean {
+  return d.getTime() < NO_EXPIRY_DATE.getTime();
+}
+
+/** YYYY-MM-DD, or "" for a batch that does not expire. */
+export function expiryToIso(d: Date): string {
+  return hasExpiry(d) ? d.toISOString().slice(0, 10) : "";
+}
+
+/** Days until expiry (negative once expired), or null for a batch that does not expire. */
+export function daysUntilExpiry(d: Date, now: Date): number | null {
+  return hasExpiry(d) ? Math.ceil((d.getTime() - now.getTime()) / (24 * 60 * 60 * 1000)) : null;
+}
+
+/**
  * Builds the next free document number like PO-2026-0007. Starts from count+1 and skips numbers that
  * are already taken (e.g. after deletions or a concurrent insert), so it never collides with a unique key.
  */
@@ -101,6 +122,24 @@ export function toPesewas(cedis: number): number {
 
 export function fromPesewas(pesewas: number): number {
   return Number((pesewas / 100).toFixed(2));
+}
+
+/**
+ * Reads the returned lines of a SaleReturn as { medicineId, base units }. Return quantities are stored in the
+ * unit the line was sold in (e.g. 1 Strip = 10 tablets); returns recorded before pack selling have no
+ * unitSize and are already in base units.
+ */
+export function parseReturnedBaseQuantities(itemsJson: string): Array<{ medicineId: string; baseQuantity: number }> {
+  try {
+    const parsed = JSON.parse(itemsJson) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((it: { medicineId?: unknown; quantity?: unknown; unitSize?: unknown }) => ({
+      medicineId: String(it?.medicineId ?? ""),
+      baseQuantity: (Number(it?.quantity) || 0) * Math.max(1, Number(it?.unitSize) || 1),
+    }));
+  } catch {
+    return [];
+  }
 }
 
 export function buildCreatedAtRange(

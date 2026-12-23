@@ -1,9 +1,9 @@
 import { z } from "zod";
 import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
-import { fromPesewas, requireSession, type SessionUser } from "./context";
+import { daysUntilExpiry, expiryToIso, fromPesewas, parseReturnedBaseQuantities, requireSession, type SessionUser } from "./context";
 import { InventoryService } from "./inventory.service";
-import { ExpenseService } from "./expenses.service";
+import { ExpenseService, isNonOperatingCategory, NON_OPERATING_CATEGORIES } from "./expenses.service";
 
 const DashboardOverviewQuerySchema = z.object({
   days: z.coerce.number().int().min(1).max(366).optional(),
@@ -253,7 +253,7 @@ export class ReportService {
     ] = await Promise.all([
       prisma.pharmacySettings.findUnique({ where: { id: "default" } }),
       prisma.sale.findMany({ orderBy: { createdAt: "desc" } }),
-      prisma.medicineBatch.findMany(),
+      prisma.medicineBatch.findMany({ include: { medicine: { select: { isActive: true, sellingPrice: true } } } }),
       prisma.medicine.count({ where: { isActive: true } }),
       prisma.expense.findMany(),
       prisma.payment.findMany(),
@@ -362,16 +362,29 @@ export class ReportService {
           : 0;
 
     const totalStockUnits = batches.reduce((s, b) => s + Math.max(0, b.quantity), 0);
-    const stockRetailPesewas = batches.reduce((s, b) => s + Math.max(0, b.quantity) * b.sellingPrice, 0);
+    // Sellable (non-expired) stock of active medicines at today's selling price, as on the Medicines page.
+    const stockRetailPesewas = batches
+      .filter((b) => b.medicine.isActive && b.expiryDate > now)
+      .reduce((s, b) => s + Math.max(0, b.quantity) * b.medicine.sellingPrice, 0);
+    // Cash actually received minus cash actually paid out in the period. Opening balances and transfers
+    // between accounts are not income or spending; unpaid (Outstanding) entries have not moved cash yet.
+    const inPeriod = (d: Date) => isAllTime || (d >= periodStart && d <= periodEnd);
+    const isNonOperatingRef = (ref: string) => NON_OPERATING_CATEGORIES.some((c) => ref.startsWith(`[${c}]`));
     const incomePesewas = payments
-      .filter((p) => p.saleId !== null && (isAllTime || (p.createdAt >= periodStart && p.createdAt <= periodEnd)))
+      .filter(
+        (p) =>
+          p.purchaseId === null &&
+          p.status === "Paid" &&
+          inPeriod(p.createdAt) &&
+          (p.saleId !== null || !isNonOperatingRef(p.reference))
+      )
       .reduce((s, p) => s + p.amount, 0);
     const expensePesewas =
       payments
-        .filter((p) => p.purchaseId !== null && (isAllTime || (p.createdAt >= periodStart && p.createdAt <= periodEnd)))
+        .filter((p) => p.purchaseId !== null && p.status === "Paid" && inPeriod(p.createdAt))
         .reduce((s, p) => s + p.amount, 0) +
       expenses
-        .filter((e) => isAllTime || (e.createdAt >= periodStart && e.createdAt <= periodEnd))
+        .filter((e) => e.status === "Paid" && !isNonOperatingCategory(e.category) && inPeriod(e.createdAt))
         .reduce((s, e) => s + e.amount, 0);
 
     return {
@@ -650,16 +663,11 @@ export class ReportService {
 
       for (const ret of s.returns) {
         if (!ret.restocked) continue;
-        try {
-          const parsed = JSON.parse(ret.itemsJson) as Array<{ medicineId: string; quantity: number }>;
-          for (const ri of parsed) {
-            const info = medCostMap.get(ri.medicineId);
-            if (info && info.qty > 0 && ri.quantity > 0) {
-              restockedCogsPesewas += Math.round((info.cost / info.qty) * ri.quantity);
-            }
+        for (const ri of parseReturnedBaseQuantities(ret.itemsJson)) {
+          const info = medCostMap.get(ri.medicineId);
+          if (info && info.qty > 0 && ri.baseQuantity > 0) {
+            restockedCogsPesewas += Math.round((info.cost / info.qty) * ri.baseQuantity);
           }
-        } catch {
-          // Ignore malformed legacy JSON
         }
       }
 
@@ -855,15 +863,16 @@ export class ReportService {
         } else {
           sellable += qty;
           activeBatchCount += 1;
-          const iso = b.expiryDate.toISOString().slice(0, 10);
-          if (!nextExpiryDate || iso < nextExpiryDate) nextExpiryDate = iso;
+          const iso = expiryToIso(b.expiryDate);
+          if (iso && (!nextExpiryDate || iso < nextExpiryDate)) nextExpiryDate = iso;
           if (b.expiryDate <= expiryCutoff) {
             expiringSoon += qty;
           }
         }
       }
 
-      const retailPesewas = onHand * m.sellingPrice;
+      // Expired stock cannot be sold, so only sellable stock has a retail value.
+      const retailPesewas = sellable * m.sellingPrice;
       const stockStatus: "out-of-stock" | "low-stock" | "in-stock" =
         sellable === 0 ? "out-of-stock" : sellable <= m.reorderLevel ? "low-stock" : "in-stock";
       const unitsSold30d = sold30dMap.get(m.id) ?? 0;
@@ -1011,6 +1020,8 @@ export class ReportService {
 
     const dailyMap = new Map<string, { inflow: number; outflow: number; count: number }>();
     for (const entry of overview.entries) {
+      // Opening balances, transfers and owner money moved are not cash flow of the business.
+      if (isNonOperatingCategory(entry.category)) continue;
       const bucket = dailyMap.get(entry.date) ?? { inflow: 0, outflow: 0, count: 0 };
       if (entry.type === "income") {
         bucket.inflow = Number((bucket.inflow + entry.amount).toFixed(2));
@@ -1120,8 +1131,9 @@ export class ReportService {
       else if (po.deliveryStatus === "Partial") partialCount += 1;
       else orderedCount += 1;
 
-      const poOrdered = po.items.reduce((s, i) => s + i.quantity, 0);
-      const poReceived = po.items.reduce((s, i) => s + i.receivedQty, 0);
+      // Lines may be ordered in packs (e.g. boxes); count everything in each medicine's base unit.
+      const poOrdered = po.items.reduce((s, i) => s + i.quantity * Math.max(1, i.unitSize || 1), 0);
+      const poReceived = po.items.reduce((s, i) => s + i.receivedQty * Math.max(1, i.unitSize || 1), 0);
       orderedUnits += poOrdered;
       receivedUnits += poReceived;
 
@@ -1150,8 +1162,8 @@ export class ReportService {
           receivedQty: 0,
           costPesewas: 0,
         };
-        curMed.orderedQty += it.quantity;
-        curMed.receivedQty += it.receivedQty;
+        curMed.orderedQty += it.quantity * Math.max(1, it.unitSize || 1);
+        curMed.receivedQty += it.receivedQty * Math.max(1, it.unitSize || 1);
         curMed.costPesewas += it.quantity * it.costPrice;
         medMap.set(it.medicineId, curMed);
       }
@@ -1244,7 +1256,6 @@ export class ReportService {
 
     const expiryAlertDays = settingsRow?.expiryAlertDays ?? 45;
     const now = new Date();
-    const dayMs = 24 * 60 * 60 * 1000;
 
     let expiredBatchCount = 0;
     let expiringSoonBatchCount = 0;
@@ -1264,9 +1275,9 @@ export class ReportService {
     const allBatches = rawBatches.map((b) => {
       const categoryName = b.medicine.category?.name ?? "General";
       allCategories.add(categoryName);
-      const daysRemaining = Math.ceil((b.expiryDate.getTime() - now.getTime()) / dayMs);
+      const daysRemaining = daysUntilExpiry(b.expiryDate, now);
       const status: "expired" | "expiring" | "healthy" =
-        daysRemaining <= 0 ? "expired" : daysRemaining <= expiryAlertDays ? "expiring" : "healthy";
+        daysRemaining === null ? "healthy" : daysRemaining <= 0 ? "expired" : daysRemaining <= expiryAlertDays ? "expiring" : "healthy";
       const costPesewas = b.quantity * b.costPrice;
       const retailPesewas = b.quantity * b.medicine.sellingPrice;
 
@@ -1306,7 +1317,7 @@ export class ReportService {
         unit: b.medicine.unit,
         batchNumber: b.batchNumber,
         quantity: b.quantity,
-        expiryDate: b.expiryDate.toISOString().slice(0, 10),
+        expiryDate: expiryToIso(b.expiryDate),
         daysRemaining,
         status,
         costValue: fromPesewas(costPesewas),
@@ -1382,6 +1393,7 @@ export class ReportService {
       prisma.customer.findMany({ orderBy: { createdAt: "desc" } }),
       prisma.sale.findMany({
         where: saleWhere,
+        include: { returns: { select: { totalRefund: true } } },
         orderBy: { createdAt: "desc" },
       }),
       prisma.pharmacySettings.findUnique({ where: { id: "default" } }),
@@ -1408,7 +1420,9 @@ export class ReportService {
     for (const s of sales) {
       const effectivePaid = Math.min(s.amountPaid, s.total);
       const balancePesewas = s.status === "Returned" ? 0 : Math.max(0, s.total - effectivePaid - s.creditedAmount);
-      const netSaleValue = s.status === "Returned" ? 0 : s.total;
+      // Same basis as the Customers page: what was charged, less any refunds.
+      const refundedPesewas = s.returns.reduce((sum, r) => sum + r.totalRefund, 0);
+      const netSaleValue = s.status === "Returned" ? 0 : Math.max(0, s.total - refundedPesewas);
 
       if (!s.customerId) {
         walkInOrdersCount += 1;

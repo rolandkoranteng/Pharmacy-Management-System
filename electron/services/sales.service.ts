@@ -28,6 +28,8 @@ const CreateSaleSchema = z.object({
       z.object({
         medicineId: z.string().min(1),
         quantity: z.number().int().positive("Quantity must be at least 1"),
+        /** Pack to sell in (MedicineSellUnit id). Omitted or null: the medicine's base unit. */
+        sellUnitId: z.string().min(1).optional().nullable(),
       })
     )
     .min(1, "Cart cannot be empty"),
@@ -44,6 +46,10 @@ const ReturnSchema = z.object({
       z.object({
         medicineId: z.string().min(1),
         medicineName: z.string().min(1),
+        /** Unit the line was sold in; omitted by older clients, meaning the base unit. */
+        unitName: z.string().optional(),
+        unitSize: z.number().int().positive().optional(),
+        /** In the line's unit (e.g. 2 strips), not base units. */
         quantity: z.number().int().positive(),
         // Ignored for pricing: the refund value is always computed on the server from the original sale.
         refundAmount: z.number().nonnegative().optional(),
@@ -71,7 +77,16 @@ const SalesHistoryQuerySchema = z.object({
   pageSize: z.number().int().min(1).max(100).optional().default(15),
 });
 
-type StoredReturnItem = { medicineId: string; medicineName: string; quantity: number; refundAmount: number };
+type StoredReturnItem = {
+  medicineId: string;
+  medicineName: string;
+  /** Empty for returns recorded before medicines could be sold in packs (base unit). */
+  unitName: string;
+  unitSize: number;
+  /** In unitName. */
+  quantity: number;
+  refundAmount: number;
+};
 
 function parseReturnItems(json: string): StoredReturnItem[] {
   try {
@@ -80,12 +95,119 @@ function parseReturnItems(json: string): StoredReturnItem[] {
     return parsed.map((p: Partial<StoredReturnItem>) => ({
       medicineId: String(p.medicineId ?? ""),
       medicineName: String(p.medicineName ?? ""),
+      unitName: String(p.unitName ?? ""),
+      unitSize: Math.max(1, Number(p.unitSize ?? 1) || 1),
       quantity: Number(p.quantity ?? 0),
       refundAmount: Number(p.refundAmount ?? 0),
     }));
   } catch {
     return [];
   }
+}
+
+type SaleItemRow = {
+  medicineId: string;
+  batchId: string;
+  quantity: number;
+  unitName: string;
+  unitSize: number;
+  unitPrice: number;
+  subtotal: number;
+  medicine: { name: string; unit: string };
+};
+
+/** One line as the customer bought it, e.g. "2 × Strip", rebuilt from its per-batch SaleItem rows. */
+type SaleLine = {
+  key: string;
+  medicineId: string;
+  medicineName: string;
+  batchId: string;
+  unitName: string;
+  unitSize: number;
+  baseQuantity: number;
+  unitPricePesewas: number;
+  subtotalPesewas: number;
+};
+
+function lineKey(medicineId: string, unitName: string, unitSize: number): string {
+  return `${medicineId}::${unitName}::${unitSize}`;
+}
+
+function rowUnit(it: SaleItemRow): { unitName: string; unitSize: number } {
+  return { unitName: it.unitName || it.medicine.unit, unitSize: Math.max(1, it.unitSize || 1) };
+}
+
+function groupSaleLines(items: SaleItemRow[]): SaleLine[] {
+  const lines = new Map<string, SaleLine>();
+  for (const it of items) {
+    const { unitName, unitSize } = rowUnit(it);
+    const key = lineKey(it.medicineId, unitName, unitSize);
+    const line = lines.get(key);
+    if (line) {
+      line.baseQuantity += it.quantity;
+      line.subtotalPesewas += it.subtotal;
+    } else {
+      lines.set(key, {
+        key,
+        medicineId: it.medicineId,
+        medicineName: it.medicine.name,
+        batchId: it.batchId,
+        unitName,
+        unitSize,
+        baseQuantity: it.quantity,
+        unitPricePesewas: it.unitPrice,
+        subtotalPesewas: it.subtotal,
+      });
+    }
+  }
+  return Array.from(lines.values());
+}
+
+function soldUnits(line: { baseQuantity: number; unitSize: number }): number {
+  return Number((line.baseQuantity / line.unitSize).toFixed(2));
+}
+
+function mapSaleLines(items: SaleItemRow[]) {
+  return groupSaleLines(items).map((l) => ({
+    medicineId: l.medicineId,
+    medicineName: l.medicineName,
+    batchId: l.batchId,
+    unitName: l.unitName,
+    unitSize: l.unitSize,
+    quantity: soldUnits(l),
+    baseQuantity: l.baseQuantity,
+    unitPrice: fromPesewas(l.unitPricePesewas),
+    total: fromPesewas(l.subtotalPesewas),
+  }));
+}
+
+/**
+ * Finds the sale line a return item refers to. Items without a unit come from returns recorded before
+ * pack selling existed, when every line was in the base unit (size 1).
+ */
+function findLineForReturn(lines: SaleLine[], item: { medicineId: string; unitName?: string; unitSize?: number }) {
+  const forMed = lines.filter((l) => l.medicineId === item.medicineId);
+  if (item.unitName) {
+    return forMed.find((l) => l.unitName === item.unitName && (!item.unitSize || l.unitSize === item.unitSize));
+  }
+  const size = item.unitSize ?? 1;
+  return forMed.find((l) => l.unitSize === size) ?? (forMed.length === 1 ? forMed[0] : undefined);
+}
+
+/** Formats base units for messages, e.g. 23 tablets with a 10-tablet strip -> "2 Strip + 3 Tablet". */
+function describeStock(baseQty: number, baseUnit: string, packs: Array<{ name: string; baseQuantity: number }>): string {
+  if (baseQty <= 0) return `0 ${baseUnit}`;
+  let rest = baseQty;
+  const parts: string[] = [];
+  for (const p of [...packs].sort((a, b) => b.baseQuantity - a.baseQuantity)) {
+    const count = Math.floor(rest / p.baseQuantity);
+    if (count > 0) {
+      parts.push(`${count} ${p.name}`);
+      rest -= count * p.baseQuantity;
+    }
+  }
+  if (rest > 0) parts.push(`${rest} ${baseUnit}`);
+  return parts.join(" + ");
 }
 
 export class SalesService {
@@ -132,14 +254,7 @@ export class SalesService {
       date: s.createdAt.toISOString(),
       customerId: s.customerId ?? "walk-in",
       customerName: s.customerName,
-      items: s.items.map((it) => ({
-        medicineId: it.medicineId,
-        medicineName: it.medicine.name,
-        batchId: it.batchId,
-        quantity: it.quantity,
-        unitPrice: fromPesewas(it.unitPrice),
-        total: fromPesewas(it.subtotal),
-      })),
+      items: mapSaleLines(s.items),
       subtotal: fromPesewas(s.subtotal),
       discount: fromPesewas(s.discount),
       tax: fromPesewas(s.tax),
@@ -222,14 +337,7 @@ export class SalesService {
         customerId: s.customerId ?? "walk-in",
         customerName: s.customerName,
         cashierName: s.user?.fullName ?? "Pharmacist",
-        items: s.items.map((it) => ({
-          medicineId: it.medicineId,
-          medicineName: it.medicine.name,
-          batchId: it.batchId,
-          quantity: it.quantity,
-          unitPrice: fromPesewas(it.unitPrice),
-          total: fromPesewas(it.subtotal),
-        })),
+        items: mapSaleLines(s.items),
         subtotal: fromPesewas(s.subtotal),
         discount: fromPesewas(s.discount),
         tax: fromPesewas(s.tax),
@@ -275,14 +383,7 @@ export class SalesService {
       customerId: s.customerId ?? "walk-in",
       customerName: s.customerName,
       cashierName: s.user?.fullName ?? "Pharmacist",
-      items: s.items.map((it) => ({
-        medicineId: it.medicineId,
-        medicineName: it.medicine.name,
-        batchId: it.batchId,
-        quantity: it.quantity,
-        unitPrice: fromPesewas(it.unitPrice),
-        total: fromPesewas(it.subtotal),
-      })),
+      items: mapSaleLines(s.items),
       subtotal: fromPesewas(s.subtotal),
       discount: fromPesewas(s.discount),
       tax: fromPesewas(s.tax),
@@ -373,6 +474,8 @@ export class SalesService {
         medicineName: string;
         batchId: string;
         quantity: number;
+        unitName: string;
+        unitSize: number;
         unitPrice: number;
         unitCost: number;
         subtotal: number;
@@ -381,10 +484,26 @@ export class SalesService {
       }> = [];
 
       for (const reqItem of input.items) {
-        const med = await tx.medicine.findUnique({ where: { id: reqItem.medicineId } });
+        const med = await tx.medicine.findUnique({ where: { id: reqItem.medicineId }, include: { sellUnits: true } });
         if (!med || !med.isActive) {
           throw new ServiceError("NOT_FOUND", `Medicine ${reqItem.medicineId} not found.`);
         }
+
+        // Resolve the unit sold: the base unit, or one of the medicine's packs (priced per pack).
+        let unitName = med.unit;
+        let unitSize = 1;
+        let unitPrice = med.sellingPrice;
+        if (reqItem.sellUnitId) {
+          const pack = med.sellUnits.find((u) => u.id === reqItem.sellUnitId);
+          if (!pack) {
+            throw new ServiceError("INVALID_SELL_UNIT", `The selected pack is no longer available for ${med.name}. Refresh and try again.`);
+          }
+          unitName = pack.name;
+          unitSize = pack.baseQuantity;
+          unitPrice = pack.sellingPrice;
+        }
+        const baseQtyRequested = reqItem.quantity * unitSize;
+        const lineTotal = reqItem.quantity * unitPrice;
 
         // Prescription-only medicines: cashiers may only sell them against a prescription.
         // Pharmacists/admins may dispense on professional judgement, which is audit-logged below.
@@ -412,15 +531,19 @@ export class SalesService {
             `Cannot sell ${med.name}: all remaining batches are expired.`
           );
         }
-        if (totalAvailable < reqItem.quantity) {
+        if (totalAvailable < baseQtyRequested) {
           throw new ServiceError(
             "INSUFFICIENT_STOCK",
-            `Insufficient non-expired stock for ${med.name}. Available: ${totalAvailable}, requested: ${reqItem.quantity}.`
+            `Insufficient non-expired stock for ${med.name}. Available: ${describeStock(totalAvailable, med.unit, med.sellUnits)}, ` +
+              `requested: ${reqItem.quantity} ${unitName}${unitSize > 1 ? ` (${baseQtyRequested} ${med.unit})` : ""}.`
           );
         }
 
-        // FEFO allocation across non-expired batches
-        let remaining = reqItem.quantity;
+        // FEFO allocation across non-expired batches. A pack may come from more than one batch; the line
+        // price is shared between the batch rows by quantity, with any rounding left on the last row.
+        let remaining = baseQtyRequested;
+        let lineCharged = 0;
+        subtotalPesewas += lineTotal;
         for (const batch of validBatches) {
           if (remaining <= 0) break;
           const take = Math.min(batch.quantity, remaining);
@@ -434,17 +557,22 @@ export class SalesService {
             throw new ServiceError("STOCK_CHANGED", `Stock for ${med.name} changed while checking out. Please try again.`);
           }
 
-          const lineSubtotal = med.sellingPrice * take;
-          subtotalPesewas += lineSubtotal;
+          const isLastRow = take === remaining;
+          const rowSubtotal = isLastRow
+            ? lineTotal - lineCharged
+            : Math.round((lineTotal * take) / baseQtyRequested);
+          lineCharged += rowSubtotal;
 
           itemAllocations.push({
             medicineId: med.id,
             medicineName: med.name,
             batchId: batch.id,
             quantity: take,
-            unitPrice: med.sellingPrice,
+            unitName,
+            unitSize,
+            unitPrice,
             unitCost: batch.costPrice,
-            subtotal: lineSubtotal,
+            subtotal: rowSubtotal,
             previousQty: batch.quantity,
             newQty,
           });
@@ -544,6 +672,8 @@ export class SalesService {
             medicineId: alloc.medicineId,
             batchId: alloc.batchId,
             quantity: alloc.quantity,
+            unitName: alloc.unitName,
+            unitSize: alloc.unitSize,
             unitPrice: alloc.unitPrice,
             unitCost: alloc.unitCost,
             subtotal: alloc.subtotal,
@@ -629,63 +759,67 @@ export class SalesService {
       if (!sale) throw new ServiceError("NOT_FOUND", "Original sale not found.");
       if (sale.status === "Returned") throw new ServiceError("ALREADY_RETURNED", "Sale has already been fully returned.");
 
-      // Tally sold & already-returned quantities per medicineId
-      const soldByMed = new Map<string, number>();
-      for (const si of sale.items) {
-        soldByMed.set(si.medicineId, (soldByMed.get(si.medicineId) ?? 0) + si.quantity);
-      }
-
-      const returnedByMed = new Map<string, number>();
+      // Work per sale line (medicine + unit sold in), counting in base units so a strip and loose
+      // tablets of the same medicine are tracked separately but restocked into the same batches.
+      const lines = groupSaleLines(sale.items);
+      const returnedBaseByLine = new Map<string, number>();
       let previouslyRefundedPesewas = 0;
       for (const prevRet of sale.returns) {
         previouslyRefundedPesewas += prevRet.totalRefund;
-        try {
-          const parsed = JSON.parse(prevRet.itemsJson) as Array<{ medicineId: string; quantity: number }>;
-          for (const pi of parsed) {
-            returnedByMed.set(pi.medicineId, (returnedByMed.get(pi.medicineId) ?? 0) + pi.quantity);
-          }
-        } catch {
-          // Ignore malformed legacy JSON
+        for (const pi of parseReturnItems(prevRet.itemsJson)) {
+          const line = findLineForReturn(lines, {
+            medicineId: pi.medicineId,
+            unitName: pi.unitName || undefined,
+            unitSize: pi.unitSize,
+          });
+          if (!line) continue;
+          returnedBaseByLine.set(line.key, (returnedBaseByLine.get(line.key) ?? 0) + pi.quantity * line.unitSize);
         }
       }
 
       // Validate requested return quantities against remaining returnable quantities
+      const requested: Array<{ item: (typeof input.items)[number]; line: SaleLine; baseQty: number }> = [];
+      const requestedBaseByLine = new Map<string, number>();
       for (const item of input.items) {
-        const sold = soldByMed.get(item.medicineId) ?? 0;
-        const alreadyReturned = returnedByMed.get(item.medicineId) ?? 0;
-        const remainingReturnable = sold - alreadyReturned;
-        if (sold === 0) {
-          throw new ServiceError("INVALID_RETURN_ITEM", `${item.medicineName} was not part of receipt ${sale.receiptNumber}.`);
-        }
-        if (item.quantity > remainingReturnable) {
+        const line = findLineForReturn(lines, item);
+        if (!line) {
           throw new ServiceError(
-            "EXCEEDS_SOLD_QUANTITY",
-            `Cannot return ${item.quantity} of ${item.medicineName}; only ${remainingReturnable} unit(s) remain returnable.`
+            "INVALID_RETURN_ITEM",
+            `${item.medicineName}${item.unitName ? ` (${item.unitName})` : ""} was not part of receipt ${sale.receiptNumber}.`
           );
         }
+        const baseQty = item.quantity * line.unitSize;
+        const alreadyRequested = requestedBaseByLine.get(line.key) ?? 0;
+        const remainingBase = line.baseQuantity - (returnedBaseByLine.get(line.key) ?? 0) - alreadyRequested;
+        if (baseQty > remainingBase) {
+          const remainingUnits = Math.max(0, Math.floor(remainingBase / line.unitSize));
+          throw new ServiceError(
+            "EXCEEDS_SOLD_QUANTITY",
+            `Cannot return ${item.quantity} ${line.unitName} of ${item.medicineName}; only ${remainingUnits} ${line.unitName} remain returnable.`
+          );
+        }
+        requestedBaseByLine.set(line.key, alreadyRequested + baseQty);
+        requested.push({ item, line, baseQty });
       }
 
       // Refund value is computed here from what was actually charged: each unit's share of the line
       // subtotal, scaled by total/subtotal so the sale-level discount and tax are apportioned fairly.
-      const lineSubtotalByMed = new Map<string, number>();
-      for (const si of sale.items) {
-        lineSubtotalByMed.set(si.medicineId, (lineSubtotalByMed.get(si.medicineId) ?? 0) + si.subtotal);
-      }
       const chargeRatio = sale.subtotal > 0 ? sale.total / sale.subtotal : 0;
-      const pricedItems = input.items.map((item) => {
-        const sold = soldByMed.get(item.medicineId) ?? 0;
-        const lineSubtotal = lineSubtotalByMed.get(item.medicineId) ?? 0;
-        const valuePesewas = sold > 0 ? Math.round(((lineSubtotal * item.quantity) / sold) * chargeRatio) : 0;
-        return { ...item, valuePesewas };
-      });
+      const pricedItems = requested.map(({ item, line, baseQty }) => ({
+        medicineId: item.medicineId,
+        medicineName: item.medicineName,
+        unitName: line.unitName,
+        unitSize: line.unitSize,
+        quantity: item.quantity,
+        valuePesewas:
+          line.baseQuantity > 0
+            ? Math.round(((line.subtotalPesewas * baseQty) / line.baseQuantity) * chargeRatio)
+            : 0,
+      }));
 
       const remainingValuePesewas = Math.max(0, sale.total - previouslyRefundedPesewas);
-      const returnedAfter = new Map(returnedByMed);
-      for (const item of input.items) {
-        returnedAfter.set(item.medicineId, (returnedAfter.get(item.medicineId) ?? 0) + item.quantity);
-      }
-      const fullyReturned = Array.from(soldByMed.entries()).every(
-        ([medId, soldQty]) => (returnedAfter.get(medId) ?? 0) >= soldQty
+      const fullyReturned = lines.every(
+        (l) => (returnedBaseByLine.get(l.key) ?? 0) + (requestedBaseByLine.get(l.key) ?? 0) >= l.baseQuantity
       );
 
       let totalRefundPesewas = pricedItems.reduce((s, i) => s + i.valuePesewas, 0);
@@ -711,12 +845,28 @@ export class SalesService {
       }));
 
       if (input.restock) {
-        for (const item of input.items) {
-          let remainingToRestock = item.quantity;
-          const matchingSaleItems = sale.items.filter((si) => si.medicineId === item.medicineId);
+        // What earlier returns of this receipt already put back into each batch, so a second partial return
+        // refills the batches that are still short instead of the first batch again.
+        const restockedByBatch = new Map<string, number>();
+        for (const mv of await tx.stockMovement.findMany({
+          where: { reference: sale.receiptNumber, movementType: "RETURN" },
+          select: { batchId: true, quantity: true },
+        })) {
+          if (mv.batchId) restockedByBatch.set(mv.batchId, (restockedByBatch.get(mv.batchId) ?? 0) + mv.quantity);
+        }
+        for (const { item, line, baseQty } of requested) {
+          let remainingToRestock = baseQty;
+          const matchingSaleItems = sale.items.filter((si) => {
+            const u = rowUnit(si);
+            return si.medicineId === line.medicineId && u.unitName === line.unitName && u.unitSize === line.unitSize;
+          });
           for (const origItem of matchingSaleItems) {
             if (remainingToRestock <= 0) break;
-            const addQty = Math.min(origItem.quantity, remainingToRestock);
+            const alreadyBack = Math.min(origItem.quantity, restockedByBatch.get(origItem.batchId) ?? 0);
+            restockedByBatch.set(origItem.batchId, (restockedByBatch.get(origItem.batchId) ?? 0) - alreadyBack);
+            const room = origItem.quantity - alreadyBack;
+            if (room <= 0) continue;
+            const addQty = Math.min(room, remainingToRestock);
             const batch = await tx.medicineBatch.findUnique({ where: { id: origItem.batchId } });
             if (batch) {
               const updatedBatch = await tx.medicineBatch.update({
@@ -863,51 +1013,45 @@ export class SalesService {
 
     const eligibleSales = salesRows
       .map((s) => {
-        const returnedMap = new Map<string, number>();
+        const lines = groupSaleLines(s.items);
+        const returnedBaseByLine = new Map<string, number>();
         let alreadyRefundedPesewas = 0;
         for (const r of s.returns) {
           alreadyRefundedPesewas += r.totalRefund;
-          try {
-            const parsed = JSON.parse(r.itemsJson) as Array<{ medicineId: string; quantity: number }>;
-            for (const pi of parsed) {
-              returnedMap.set(pi.medicineId, (returnedMap.get(pi.medicineId) ?? 0) + pi.quantity);
-            }
-          } catch {
-            // ignore
-          }
-        }
-
-        // Aggregate per medicineId in case FEFO split a medicine across multiple SaleItems
-        const medMap = new Map<
-          string,
-          { medicineId: string; medicineName: string; soldQty: number; unitPrice: number; total: number }
-        >();
-        for (const it of s.items) {
-          const prev = medMap.get(it.medicineId);
-          if (prev) {
-            prev.soldQty += it.quantity;
-            prev.total = Number((prev.total + fromPesewas(it.subtotal)).toFixed(2));
-          } else {
-            medMap.set(it.medicineId, {
-              medicineId: it.medicineId,
-              medicineName: it.medicine.name,
-              soldQty: it.quantity,
-              unitPrice: fromPesewas(it.unitPrice),
-              total: fromPesewas(it.subtotal),
+          for (const pi of parseReturnItems(r.itemsJson)) {
+            const line = findLineForReturn(lines, {
+              medicineId: pi.medicineId,
+              unitName: pi.unitName || undefined,
+              unitSize: pi.unitSize,
             });
+            if (!line) continue;
+            returnedBaseByLine.set(line.key, (returnedBaseByLine.get(line.key) ?? 0) + pi.quantity * line.unitSize);
           }
         }
 
-        const items = Array.from(medMap.values())
-          .map((m) => {
-            const alreadyReturnedQty = returnedMap.get(m.medicineId) ?? 0;
-            const returnableQty = Math.max(0, m.soldQty - alreadyReturnedQty);
+        // One entry per sale line (medicine + unit sold in); quantities are in that unit.
+        const items = lines
+          .map((l) => {
+            const soldQty = Math.floor(l.baseQuantity / l.unitSize);
+            const alreadyReturnedQty = Math.floor((returnedBaseByLine.get(l.key) ?? 0) / l.unitSize);
+            const returnableQty = Math.max(0, soldQty - alreadyReturnedQty);
+            const total = fromPesewas(l.subtotalPesewas);
             // Net value per unit actually charged (after sale discount and tax) = server refund basis.
             const refundUnitValue =
-              m.soldQty > 0 && s.subtotal > 0
-                ? Number(((m.total / m.soldQty) * (s.total / s.subtotal)).toFixed(4))
-                : 0;
-            return { ...m, alreadyReturnedQty, returnableQty, refundUnitValue };
+              soldQty > 0 && s.subtotal > 0 ? Number(((total / soldQty) * (s.total / s.subtotal)).toFixed(4)) : 0;
+            return {
+              lineKey: l.key,
+              medicineId: l.medicineId,
+              medicineName: l.medicineName,
+              unitName: l.unitName,
+              unitSize: l.unitSize,
+              soldQty,
+              unitPrice: fromPesewas(l.unitPricePesewas),
+              total,
+              alreadyReturnedQty,
+              returnableQty,
+              refundUnitValue,
+            };
           })
           .filter((m) => m.returnableQty > 0);
 

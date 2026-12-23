@@ -30,7 +30,9 @@ export async function PATCH(
     const data =
       body?.action === "restore"
         ? await MedicineService.restore(id, user)
-        : await MedicineService.update(id, body, user);
+        : body?.action === "changeBaseUnit"
+          ? await MedicineService.changeBaseUnit(id, body, user)
+          : await MedicineService.update(id, body, user);
     return NextResponse.json({ ok: true, data });
   } catch (err) {
     return handleAuthError(err);

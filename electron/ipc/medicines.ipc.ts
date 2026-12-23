@@ -7,6 +7,7 @@ export function registerMedicinesIpc(): void {
   registerIpc("medicines:getById", (id: string) => MedicineService.getById(id));
   registerIpc("medicines:create", (input: unknown) => MedicineService.create(input));
   registerIpc("medicines:update", (id: string, input: unknown) => MedicineService.update(id, input));
+  registerIpc("medicines:changeBaseUnit", (id: string, input: unknown) => MedicineService.changeBaseUnit(id, input));
   registerIpc("medicines:archive", (id: string) => MedicineService.archive(id));
   registerIpc("medicines:restore", (id: string) => MedicineService.restore(id));
   registerIpc("medicines:deletePermanent", (id: string) => MedicineService.deletePermanent(id));

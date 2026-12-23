@@ -231,7 +231,7 @@ export default function DashboardPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5">
         <div>
           <h1 className="text-2xl md:text-3xl font-bold text-gray-900 dark:text-slate-100">
-            Good morning, {firstName}
+            Welcome, {firstName}
           </h1>
           <p className="text-sm text-gray-500 dark:text-slate-400 mt-1">
             {pharmacyName} · {branchName} live database overview.

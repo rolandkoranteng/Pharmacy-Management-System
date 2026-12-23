@@ -32,6 +32,8 @@ type SaleRecord = {
   items: Array<{
     medicineId: string;
     medicineName: string;
+    unitName?: string;
+    unitSize?: number;
     quantity: number;
     unitPrice: number;
     total: number;
@@ -180,8 +182,14 @@ export default function SaleReceiptPage({ params }: { params: Promise<{ id: stri
             {sale.items.map((item, idx) => (
               <tr key={idx}>
                 <td className="py-3 font-medium text-gray-900 dark:text-slate-100">{item.medicineName}</td>
-                <td className="py-3 text-center text-gray-600 dark:text-slate-300">{item.quantity}</td>
-                <td className="py-3 text-right text-gray-600 dark:text-slate-300">{formatMoney(item.unitPrice, cur)}</td>
+                <td className="py-3 text-center text-gray-600 dark:text-slate-300">
+                  {item.quantity}
+                  {item.unitName ? ` ${item.unitName}` : ""}
+                </td>
+                <td className="py-3 text-right text-gray-600 dark:text-slate-300">
+                  {formatMoney(item.unitPrice, cur)}
+                  {item.unitName && <span className="text-[11px] text-gray-400"> / {item.unitName}</span>}
+                </td>
                 <td className="py-3 text-right font-semibold text-gray-900 dark:text-slate-100">
                   {formatMoney(item.total, cur)}
                 </td>

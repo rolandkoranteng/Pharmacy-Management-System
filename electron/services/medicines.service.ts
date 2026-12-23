@@ -1,8 +1,17 @@
+import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { ensureDatabaseInitialized } from "../database/initialize";
 import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
-import { fromPesewas, parseDateInput, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
+import { expiryToIso, fromPesewas, hasExpiry, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
+import { assertBatchNumberFree, createStockBatch, generateBatchNumber, resolveBatchExpiry } from "./stock-batches";
+
+const SellUnitInputSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().trim().min(1, "Pack name is required"),
+  baseQuantity: z.number().int().min(2, "A pack must contain at least 2 base units"),
+  sellingPrice: z.number().nonnegative(),
+});
 
 const MedicineCreateSchema = z.object({
   name: z.string().trim().min(1),
@@ -20,7 +29,11 @@ const MedicineCreateSchema = z.object({
   sellingPrice: z.number().nonnegative(),
   reorderLevel: z.number().int().nonnegative().default(20),
   requiresPrescription: z.boolean().default(false),
+  /** The product does not expire (e.g. supplies); otherwise every batch needs an expiry date. */
+  noExpiry: z.boolean().default(false),
   manufacturer: z.string().optional().default(""),
+  /** Larger packs this medicine is also sold in. Stock and prices above are per `unit` (the base unit). */
+  sellUnits: z.array(SellUnitInputSchema).max(10).optional(),
   imageUrl: z
     .string()
     .trim()
@@ -31,15 +44,48 @@ const MedicineCreateSchema = z.object({
     }),
   initialBatch: z
     .object({
-      batchNumber: z.string().trim().min(1),
+      /** Blank: a batch number is generated. */
+      batchNumber: z.string().trim().optional().default(""),
       quantity: z.number().int().nonnegative(),
-      expiryDate: z.string().min(4),
+      /** Required unless the medicine is marked noExpiry. */
+      expiryDate: z.string().trim().optional().default(""),
       supplierId: z.string().optional(),
     })
     .optional(),
 });
 
-const MedicineUpdateSchema = MedicineCreateSchema.partial().omit({ initialBatch: true });
+/** One stock batch as edited on the medicine form. No id: a new batch. */
+const BatchEditSchema = z.object({
+  id: z.string().optional(),
+  /** Blank: keep the current number, or generate one for a new batch. */
+  batchNumber: z.string().trim().optional().default(""),
+  /** Required unless the medicine is marked noExpiry (then ignored). */
+  expiryDate: z.string().trim().optional().default(""),
+  quantity: z.number().int().nonnegative("Batch quantity cannot be negative."),
+  /** The quantity the form was opened with, so a sale made meanwhile is not silently overwritten. */
+  originalQuantity: z.number().int().optional(),
+});
+
+const MedicineUpdateSchema = MedicineCreateSchema.partial()
+  .omit({ initialBatch: true })
+  .extend({
+    batches: z.array(BatchEditSchema).max(200).optional(),
+    stockReason: z.string().trim().optional(),
+  });
+
+const ChangeBaseUnitSchema = z.object({
+  newUnit: z.string().trim().min(1, "Enter the smaller unit, e.g. Tablet"),
+  perCurrentUnit: z.number().int().min(2, "Enter how many smaller units are in one current unit (at least 2)").max(10000),
+  newSellingPrice: z.number().nonnegative(),
+});
+
+type SellUnitRow = { id: string; name: string; baseQuantity: number; sellingPrice: number };
+
+function mapSellUnits(units: SellUnitRow[] | undefined) {
+  return [...(units ?? [])]
+    .sort((a, b) => a.baseQuantity - b.baseQuantity)
+    .map((u) => ({ id: u.id, name: u.name, baseQuantity: u.baseQuantity, sellingPrice: fromPesewas(u.sellingPrice) }));
+}
 
 const MedicinesCatalogQuerySchema = z.object({
   search: z.string().optional().default(""),
@@ -68,10 +114,12 @@ function mapCatalogMedicine(
     sellingPrice: number;
     reorderLevel: number;
     requiresPrescription: boolean;
+    noExpiry: boolean;
     manufacturer: string;
     description: string;
     isActive: boolean;
     batches: Array<{ quantity: number; expiryDate: Date }>;
+    sellUnits?: SellUnitRow[];
   },
   now: Date,
   imageUrl = ""
@@ -96,15 +144,17 @@ function mapCatalogMedicine(
     sellingPrice: fromPesewas(m.sellingPrice),
     reorderLevel: m.reorderLevel,
     requiresPrescription: m.requiresPrescription,
+    noExpiry: m.noExpiry,
     manufacturer: m.manufacturer,
     description: m.description,
     imageUrl,
     isActive: m.isActive,
+    sellUnits: mapSellUnits(m.sellUnits),
     totalStock,
     sellableStock,
     expiredStock,
     batchCount: m.batches.filter((b) => b.quantity > 0).length,
-    nextExpiryDate: sellableBatches[0]?.expiryDate.toISOString().slice(0, 10) ?? null,
+    nextExpiryDate: (sellableBatches[0] && expiryToIso(sellableBatches[0].expiryDate)) || null,
   };
 }
 
@@ -174,7 +224,7 @@ export class MedicineService {
     const [rows, imageMap] = await Promise.all([
       prisma.medicine.findMany({
         where: { isActive: true },
-        include: { category: true, batches: { orderBy: { expiryDate: "asc" } } },
+        include: { category: true, sellUnits: true, batches: { orderBy: { expiryDate: "asc" } } },
         orderBy: { createdAt: "desc" },
       }),
       this.readImageMap(prisma),
@@ -194,14 +244,14 @@ export class MedicineService {
     const [rows, activeRows, archivedMedicines, categories, settings, imageMap] = await Promise.all([
       prisma.medicine.findMany({
         where: statusWhere,
-        include: { category: true, batches: { orderBy: { expiryDate: "asc" } } },
+        include: { category: true, sellUnits: true, batches: { orderBy: { expiryDate: "asc" } } },
         orderBy: { createdAt: "desc" },
       }),
       q.status === "active"
         ? Promise.resolve(null)
         : prisma.medicine.findMany({
             where: { isActive: true },
-            include: { category: true, batches: { orderBy: { expiryDate: "asc" } } },
+            include: { category: true, sellUnits: true, batches: { orderBy: { expiryDate: "asc" } } },
           }),
       prisma.medicine.count({ where: { isActive: false } }),
       prisma.category.findMany({ orderBy: { name: "asc" } }),
@@ -284,7 +334,7 @@ export class MedicineService {
     const [m, imageMap] = await Promise.all([
       prisma.medicine.findUnique({
         where: { id },
-        include: { category: true, batches: { orderBy: { expiryDate: "asc" } } },
+        include: { category: true, sellUnits: true, batches: { orderBy: { expiryDate: "asc" } } },
       }),
       this.readImageMap(prisma, id),
     ]);
@@ -305,14 +355,16 @@ export class MedicineService {
       sellingPrice: fromPesewas(m.sellingPrice),
       reorderLevel: m.reorderLevel,
       requiresPrescription: m.requiresPrescription,
+      noExpiry: m.noExpiry,
       manufacturer: m.manufacturer,
       description: m.description,
       imageUrl: imageMap.get(m.id) ?? "",
+      sellUnits: mapSellUnits(m.sellUnits),
       batches: m.batches.map((b) => ({
         id: b.id,
         medicineId: b.medicineId,
         batchNumber: b.batchNumber,
-        expiryDate: b.expiryDate.toISOString().slice(0, 10),
+        expiryDate: expiryToIso(b.expiryDate),
         quantity: b.quantity,
         costPrice: fromPesewas(b.costPrice),
         sellingPrice: fromPesewas(b.sellingPrice),
@@ -452,6 +504,7 @@ export class MedicineService {
           sellingPrice: sellPesewas,
           reorderLevel: input.reorderLevel,
           requiresPrescription: input.requiresPrescription,
+          noExpiry: input.noExpiry,
           manufacturer: input.manufacturer,
         },
       });
@@ -460,30 +513,24 @@ export class MedicineService {
         await this.writeImageUrl(tx, med.id, input.imageUrl);
       }
 
+      if (input.sellUnits) {
+        await this.replaceSellUnits(tx, med.id, med.unit, input.sellUnits);
+      }
+
       if (input.initialBatch && input.initialBatch.quantity > 0) {
-        const batch = await tx.medicineBatch.create({
-          data: {
-            medicineId: med.id,
-            batchNumber: input.initialBatch.batchNumber,
-            expiryDate: parseDateInput(input.initialBatch.expiryDate, "Opening batch expiry date"),
-            quantity: input.initialBatch.quantity,
-            costPrice: costPesewas,
-            sellingPrice: sellPesewas,
-            supplierId: input.initialBatch.supplierId || null,
-          },
-        });
-        await tx.stockMovement.create({
-          data: {
-            medicineId: med.id,
-            batchId: batch.id,
-            movementType: "PURCHASE",
-            quantity: input.initialBatch.quantity,
-            previousQuantity: 0,
-            newQuantity: input.initialBatch.quantity,
-            reference: med.sku,
-            reason: "Initial opening stock",
-            userId: actor.id,
-          },
+        await createStockBatch(tx, {
+          medicineId: med.id,
+          batchNumber: input.initialBatch.batchNumber,
+          expiryDate: input.initialBatch.expiryDate,
+          noExpiry: med.noExpiry,
+          quantity: input.initialBatch.quantity,
+          costPrice: costPesewas,
+          sellingPrice: sellPesewas,
+          supplierId: input.initialBatch.supplierId,
+          movementType: "PURCHASE",
+          reference: med.sku,
+          reason: "Initial opening stock",
+          userId: actor.id,
         });
       }
 
@@ -503,7 +550,13 @@ export class MedicineService {
 
   static async update(id: string, rawInput: unknown, userOverride?: SessionUser) {
     const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
-    const input = MedicineUpdateSchema.parse(rawInput);
+    // Zod fills `.default()` values even for omitted keys of a partial schema, which would reset fields the
+    // caller did not send (unit, reorder level, brand name...). Keep only the keys actually provided.
+    const parsed = MedicineUpdateSchema.parse(rawInput);
+    const provided = new Set(Object.keys(rawInput && typeof rawInput === "object" ? rawInput : {}));
+    const input = Object.fromEntries(
+      Object.entries(parsed).filter(([key]) => provided.has(key))
+    ) as Partial<typeof parsed>;
     const prisma = await getPrisma();
 
     const nextSku = input.sku?.trim() || undefined;
@@ -517,6 +570,24 @@ export class MedicineService {
         input.dosageForm !== undefined ? await this.ensureMasterOptionName(tx, "dosageForm", input.dosageForm) : undefined;
       const unit =
         input.unit !== undefined ? await this.ensureMasterOptionName(tx, "unit", input.unit) : undefined;
+
+      // Changing the base unit only relabels numbers: 10 Strips would silently become 10 Tablets. Once a
+      // medicine has stock or history, the unit must be converted with changeBaseUnit ("Sell in smaller pieces").
+      if (unit !== undefined) {
+        const current = await tx.medicine.findUnique({
+          where: { id },
+          select: { unit: true, _count: { select: { batches: true, saleItems: true, purchaseItems: true, prescriptionItems: true } } },
+        });
+        if (!current) throw new ServiceError("NOT_FOUND", "Medicine not found.");
+        const c = current._count;
+        if (unit !== current.unit && c.batches + c.saleItems + c.purchaseItems + c.prescriptionItems > 0) {
+          throw new ServiceError(
+            "UNIT_LOCKED",
+            `The stock unit cannot be changed from "${current.unit}" to "${unit}" because this medicine already has stock or ` +
+              `history counted in ${current.unit}. To sell it in smaller pieces, use "Sell ${current.unit} in smaller pieces" on the edit page.`
+          );
+        }
+      }
 
       const med = await tx.medicine.update({
         where: { id },
@@ -535,12 +606,39 @@ export class MedicineService {
           ...(input.sellingPrice !== undefined && { sellingPrice: toPesewas(input.sellingPrice) }),
           ...(input.reorderLevel !== undefined && { reorderLevel: input.reorderLevel }),
           ...(input.requiresPrescription !== undefined && { requiresPrescription: input.requiresPrescription }),
+          ...(input.noExpiry !== undefined && { noExpiry: input.noExpiry }),
           ...(input.manufacturer !== undefined && { manufacturer: input.manufacturer }),
         },
       });
 
       if (input.imageUrl !== undefined) {
         await this.writeImageUrl(tx, id, input.imageUrl);
+      }
+
+      if (input.sellUnits !== undefined) {
+        await this.replaceSellUnits(tx, id, med.unit, input.sellUnits);
+      } else if (unit !== undefined) {
+        const clash = await tx.medicineSellUnit.findFirst({ where: { medicineId: id, name: med.unit } });
+        if (clash) {
+          throw new ServiceError("INVALID_SELL_UNIT", `"${med.unit}" is already one of this medicine's packs. Choose a different base unit.`);
+        }
+      }
+
+      if (input.batches?.length) {
+        await this.applyBatchEdits(tx, med, input.batches, input.stockReason?.trim() || "Edited on medicine form", actor);
+      }
+
+      // Unmarking "does not expire": stock on hand must get real expiry dates, or it would never be flagged.
+      if (input.noExpiry === false) {
+        const undated = (await tx.medicineBatch.findMany({ where: { medicineId: id, quantity: { gt: 0 } } })).filter(
+          (b) => !hasExpiry(b.expiryDate)
+        );
+        if (undated.length > 0) {
+          throw new ServiceError(
+            "EXPIRY_REQUIRED",
+            `Enter expiry dates for batch(es) ${undated.map((b) => b.batchNumber).join(", ")} before marking ${med.name} as expiring.`
+          );
+        }
       }
 
       await recordAudit(tx, {
@@ -555,6 +653,243 @@ export class MedicineService {
     });
 
     return this.getById(updated.id, actor);
+  }
+
+  /**
+   * Applies batch edits from the medicine form: renames batches, changes expiry dates, and sets quantities.
+   * A quantity change is recorded as an ADJUSTMENT stock movement with `reason`. Batches without an id are
+   * created. Batches not listed are left as they are (never deleted, so sales history keeps its batch).
+   */
+  private static async applyBatchEdits(
+    tx: Prisma.TransactionClient,
+    med: { id: string; name: string; sku: string; costPrice: number; sellingPrice: number; noExpiry: boolean },
+    edits: Array<z.infer<typeof BatchEditSchema>>,
+    reason: string,
+    actor: SessionUser
+  ): Promise<void> {
+    const reference = `ADJ-${Date.now().toString().slice(-5)}`;
+    const existing = await tx.medicineBatch.findMany({ where: { medicineId: med.id } });
+    const byId = new Map(existing.map((b) => [b.id, b]));
+
+    for (const edit of edits.filter((e) => e.id)) {
+      const batch = byId.get(edit.id!);
+      if (!batch) throw new ServiceError("NOT_FOUND", "One of the stock batches no longer exists. Reload the page and try again.");
+
+      const batchNumber = edit.batchNumber || batch.batchNumber;
+      const expiryDate = resolveBatchExpiry(edit.expiryDate, med.noExpiry, `batch ${batchNumber}`);
+      if (batchNumber !== batch.batchNumber) await assertBatchNumberFree(tx, med.id, batchNumber, batch.id);
+
+      const delta = edit.quantity - batch.quantity;
+      if (delta !== 0 && edit.originalQuantity !== undefined && edit.originalQuantity !== batch.quantity) {
+        throw new ServiceError(
+          "STOCK_CHANGED",
+          `Stock of batch ${batch.batchNumber} changed to ${batch.quantity} while you were editing (for example, a sale). Reload the page and enter the quantity again.`
+        );
+      }
+      const renamed = batchNumber !== batch.batchNumber;
+      const redated = expiryDate.getTime() !== batch.expiryDate.getTime();
+      if (!renamed && !redated && delta === 0) continue;
+
+      if (delta !== 0) {
+        // Guarded update: only applies if no sale changed the batch since it was read above.
+        const guard = await tx.medicineBatch.updateMany({
+          where: { id: batch.id, quantity: batch.quantity },
+          data: { quantity: edit.quantity, batchNumber, expiryDate },
+        });
+        if (guard.count !== 1) {
+          throw new ServiceError("STOCK_CHANGED", `Stock of batch ${batch.batchNumber} changed while saving. Reload the page and try again.`);
+        }
+        await tx.stockMovement.create({
+          data: {
+            medicineId: med.id,
+            batchId: batch.id,
+            movementType: "ADJUSTMENT",
+            quantity: delta,
+            previousQuantity: batch.quantity,
+            newQuantity: edit.quantity,
+            reference,
+            reason,
+            userId: actor.id,
+          },
+        });
+      } else {
+        await tx.medicineBatch.update({ where: { id: batch.id }, data: { batchNumber, expiryDate } });
+      }
+
+      const changes: string[] = [];
+      if (renamed) changes.push(`batch no. ${batch.batchNumber} -> ${batchNumber}`);
+      if (redated) changes.push(`expiry ${expiryToIso(batch.expiryDate) || "none"} -> ${expiryToIso(expiryDate) || "none"}`);
+      if (delta !== 0) changes.push(`qty ${batch.quantity} -> ${edit.quantity} (${reason})`);
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "UPDATE_BATCH",
+        entity: "MedicineBatch",
+        entityId: batch.id,
+        details: `${med.name} (${batchNumber}): ${changes.join(", ")}`,
+      });
+    }
+
+    for (const edit of edits.filter((e) => !e.id && e.quantity > 0)) {
+      const batch = await createStockBatch(tx, {
+        medicineId: med.id,
+        batchNumber: edit.batchNumber || (await generateBatchNumber(tx, med.id)),
+        expiryDate: edit.expiryDate,
+        noExpiry: med.noExpiry,
+        quantity: edit.quantity,
+        costPrice: med.costPrice,
+        sellingPrice: med.sellingPrice,
+        movementType: "ADJUSTMENT",
+        reference,
+        reason,
+        userId: actor.id,
+      });
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "CREATE_BATCH",
+        entity: "MedicineBatch",
+        entityId: batch.id,
+        details: `${med.name} (${batch.batchNumber}): new batch of ${edit.quantity}, exp ${expiryToIso(batch.expiryDate) || "none"} (${reason})`,
+      });
+    }
+  }
+
+  /**
+   * Makes the medicine's pack list exactly `units`: updates listed packs (matched by id), creates new ones,
+   * and deletes the rest. Past sales keep their own copy of the unit name and size, so deleting is safe.
+   */
+  private static async replaceSellUnits(
+    tx: Pick<Awaited<ReturnType<typeof getPrisma>>, "medicineSellUnit" | "masterOption">,
+    medicineId: string,
+    baseUnit: string,
+    units: Array<z.infer<typeof SellUnitInputSchema>>
+  ): Promise<void> {
+    const seen = new Set<string>([baseUnit.trim().toLowerCase()]);
+    const resolved: Array<{ id?: string; name: string; baseQuantity: number; sellingPrice: number }> = [];
+    for (const u of units) {
+      const name = await this.ensureMasterOptionName(tx, "unit", u.name);
+      const key = name.toLowerCase();
+      if (key === baseUnit.trim().toLowerCase()) {
+        throw new ServiceError("INVALID_SELL_UNIT", `A pack cannot have the same name as the base unit "${baseUnit}".`);
+      }
+      if (seen.has(key)) {
+        throw new ServiceError("INVALID_SELL_UNIT", `Pack "${name}" is listed more than once.`);
+      }
+      seen.add(key);
+      resolved.push({ id: u.id, name, baseQuantity: u.baseQuantity, sellingPrice: toPesewas(u.sellingPrice) });
+    }
+
+    const existing = await tx.medicineSellUnit.findMany({ where: { medicineId } });
+    const keepIds = new Set(resolved.map((u) => u.id).filter((id): id is string => !!id && existing.some((e) => e.id === id)));
+    await tx.medicineSellUnit.deleteMany({ where: { medicineId, id: { notIn: Array.from(keepIds) } } });
+    for (const u of resolved) {
+      const data = { name: u.name, baseQuantity: u.baseQuantity, sellingPrice: u.sellingPrice };
+      if (u.id && keepIds.has(u.id)) {
+        await tx.medicineSellUnit.update({ where: { id: u.id }, data });
+      } else {
+        await tx.medicineSellUnit.create({ data: { medicineId, ...data } });
+      }
+    }
+  }
+
+  /**
+   * Splits a medicine's base unit into a smaller one so it can be sold loose, e.g. a medicine stocked by the
+   * "Strip" becomes stocked by the "Tablet", with "Strip" (= perCurrentUnit tablets) kept as a pack.
+   * Rescales every stored quantity of this medicine (batches, past sales, returns, purchases, prescriptions,
+   * stock movements, reorder level) so history and stock stay consistent. Money totals do not change;
+   * per-base-unit costs are divided and rounded to the nearest pesewa.
+   */
+  static async changeBaseUnit(id: string, rawInput: unknown, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const input = ChangeBaseUnitSchema.parse(rawInput);
+    const prisma = await getPrisma();
+    const n = input.perCurrentUnit;
+    const divide = (pesewas: number) => Math.round(pesewas / n);
+
+    await prisma.$transaction(async (tx) => {
+      const med = await tx.medicine.findUnique({ where: { id }, include: { sellUnits: true, batches: true } });
+      if (!med) throw new ServiceError("NOT_FOUND", "Medicine not found.");
+      const oldUnit = med.unit;
+      const newUnit = await this.ensureMasterOptionName(tx, "unit", input.newUnit);
+      if (newUnit.toLowerCase() === oldUnit.toLowerCase()) {
+        throw new ServiceError("INVALID_SELL_UNIT", `The smaller unit must be different from "${oldUnit}".`);
+      }
+      if (med.sellUnits.some((u) => u.name.toLowerCase() === newUnit.toLowerCase())) {
+        throw new ServiceError("INVALID_SELL_UNIT", `"${newUnit}" is already one of this medicine's packs.`);
+      }
+
+      await tx.medicine.update({
+        where: { id },
+        data: {
+          unit: newUnit,
+          costPrice: divide(med.costPrice),
+          sellingPrice: toPesewas(input.newSellingPrice),
+          reorderLevel: med.reorderLevel * n,
+        },
+      });
+      await tx.medicineSellUnit.updateMany({ where: { medicineId: id }, data: { baseQuantity: { multiply: n } } });
+      await tx.medicineSellUnit.create({
+        data: { medicineId: id, name: oldUnit, baseQuantity: n, sellingPrice: med.sellingPrice },
+      });
+
+      for (const b of med.batches) {
+        await tx.medicineBatch.update({
+          where: { id: b.id },
+          data: { quantity: b.quantity * n, costPrice: divide(b.costPrice), sellingPrice: divide(b.sellingPrice) },
+        });
+      }
+
+      await tx.$executeRawUnsafe(
+        `UPDATE "SaleItem" SET "quantity" = "quantity" * ?, "unitSize" = "unitSize" * ?,
+           "unitCost" = CAST(ROUND("unitCost" * 1.0 / ?) AS INTEGER),
+           "unitName" = CASE WHEN "unitName" = '' THEN ? ELSE "unitName" END
+         WHERE "medicineId" = ?`,
+        n, n, n, oldUnit, id
+      );
+      await tx.$executeRawUnsafe(
+        `UPDATE "PurchaseItem" SET "unitSize" = "unitSize" * ?,
+           "unitName" = CASE WHEN "unitName" = '' THEN ? ELSE "unitName" END
+         WHERE "medicineId" = ?`,
+        n, oldUnit, id
+      );
+      await tx.$executeRawUnsafe(
+        `UPDATE "StockMovement" SET "quantity" = "quantity" * ?, "previousQuantity" = "previousQuantity" * ?,
+           "newQuantity" = "newQuantity" * ? WHERE "medicineId" = ?`,
+        n, n, n, id
+      );
+      await tx.$executeRawUnsafe(`UPDATE "PrescriptionItem" SET "quantity" = "quantity" * ? WHERE "medicineId" = ?`, n, id);
+
+      // Returns store their lines as JSON; lines in the old base unit become packs of n.
+      const returns = await tx.saleReturn.findMany({ where: { sale: { items: { some: { medicineId: id } } } } });
+      for (const r of returns) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(r.itemsJson);
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(parsed)) continue;
+        let changed = false;
+        const next = parsed.map((it: Record<string, unknown>) => {
+          if (it?.medicineId !== id) return it;
+          changed = true;
+          return { ...it, unitName: (it.unitName as string) || oldUnit, unitSize: (Number(it.unitSize) || 1) * n };
+        });
+        if (changed) await tx.saleReturn.update({ where: { id: r.id }, data: { itemsJson: JSON.stringify(next) } });
+      }
+
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "CHANGE_BASE_UNIT",
+        entity: "Medicine",
+        entityId: id,
+        details: `${med.name}: stock unit changed from ${oldUnit} to ${newUnit} (1 ${oldUnit} = ${n} ${newUnit})`,
+      });
+    });
+
+    return this.getById(id, actor);
   }
 
   static async archive(id: string, userOverride?: SessionUser) {
@@ -697,7 +1032,7 @@ export class MedicineService {
             select: {
               id: true,
               sellingPrice: true,
-              batches: { select: { quantity: true } },
+              batches: { select: { quantity: true, expiryDate: true } },
             },
           },
         },
@@ -716,13 +1051,16 @@ export class MedicineService {
       masterCountsMap.set(g.kind, g._count._all);
     }
 
+    const now = new Date();
     const allCategories = rows.map((c) => {
       let totalUnits = 0;
       let retailPesewas = 0;
       for (const m of c.medicines) {
         const medUnits = m.batches.reduce((s, b) => s + Math.max(0, b.quantity), 0);
         totalUnits += medUnits;
-        retailPesewas += medUnits * m.sellingPrice;
+        // Only sellable (non-expired) stock has a retail value, as on the Medicines and Inventory pages.
+        const sellableUnits = m.batches.filter((b) => b.expiryDate > now).reduce((s, b) => s + Math.max(0, b.quantity), 0);
+        retailPesewas += sellableUnits * m.sellingPrice;
       }
       return {
         id: c.id,
@@ -930,8 +1268,13 @@ export class MedicineService {
   ): Promise<Map<string, number>> {
     const usage = new Map<string, number>();
     if (kind === "unit") {
-      const grouped = await prisma.medicine.groupBy({ by: ["unit"], _count: { _all: true } });
+      // A unit is in use as a medicine's base unit or as one of its packs.
+      const [grouped, packs] = await Promise.all([
+        prisma.medicine.groupBy({ by: ["unit"], _count: { _all: true } }),
+        prisma.medicineSellUnit.groupBy({ by: ["name"], _count: { _all: true } }),
+      ]);
       for (const g of grouped) usage.set(g.unit, g._count._all);
+      for (const g of packs) usage.set(g.name, (usage.get(g.name) ?? 0) + g._count._all);
       return usage;
     }
     if (kind === "dosageForm") {
@@ -1098,6 +1441,7 @@ export class MedicineService {
       if (input.name && input.name !== current.name) {
         if (current.kind === "unit") {
           await tx.medicine.updateMany({ where: { unit: current.name }, data: { unit: input.name } });
+          await tx.medicineSellUnit.updateMany({ where: { name: current.name }, data: { name: input.name } });
         } else if (current.kind === "dosageForm") {
           await tx.medicine.updateMany({
             where: { dosageForm: current.name },

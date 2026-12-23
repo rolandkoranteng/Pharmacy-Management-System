@@ -2180,4 +2180,576 @@ describe("PharmaCare Offline Backend Integration Suite", () => {
     const backups = await BackupService.listBackups(dir, admin);
     expect(backups.some((b) => b.fileName.startsWith("pharmacare-auto-2026") || b.fileName.startsWith(`pharmacare-auto-${new Date().getFullYear()}`))).toBe(true);
   });
+
+  it("59. Sells one medicine by the tablet, strip and box, buys it by the box, and returns per sold line", async () => {
+    await AuthenticationService.login({ username: "admin", password: adminPassword });
+    const prisma = await getPrisma();
+
+    const med = await MedicineService.create({
+      name: "Paracetamol 500mg (packs)",
+      genericName: "Paracetamol",
+      categoryName: "Analgesics",
+      dosageForm: "Tablet",
+      unit: "Tablet",
+      costPrice: 0.1,
+      sellingPrice: 0.2,
+      sellUnits: [
+        { name: "Box", baseQuantity: 100, sellingPrice: 12 },
+        { name: "Strip", baseQuantity: 10, sellingPrice: 1.5 },
+      ],
+      initialBatch: { batchNumber: "PCM-A", quantity: 15, expiryDate: "2027-06-01" },
+    });
+    expect(med.sellUnits.map((u) => `${u.name}:${u.baseQuantity}:${u.sellingPrice}`)).toEqual([
+      "Strip:10:1.5",
+      "Box:100:12",
+    ]);
+    const strip = med.sellUnits.find((u) => u.name === "Strip")!;
+    const box = med.sellUnits.find((u) => u.name === "Box")!;
+
+    // A pack may not reuse the base unit's name or repeat another pack.
+    await expect(
+      MedicineService.update(med.id, { sellUnits: [{ name: "Tablet", baseQuantity: 5, sellingPrice: 1 }] })
+    ).rejects.toThrow(/same name as the base unit/i);
+    await expect(
+      MedicineService.update(med.id, {
+        sellUnits: [
+          { name: "Strip", baseQuantity: 10, sellingPrice: 1.5 },
+          { name: "strip", baseQuantity: 20, sellingPrice: 3 },
+        ],
+      })
+    ).rejects.toThrow(/more than once/i);
+
+    // Buy 1 box at GH₵ 8.00: stock goes up by 100 tablets at 8 pesewas each.
+    const po = await PurchaseService.create({
+      supplierId,
+      items: [{ medicineId: med.id, sellUnitId: box.id, orderedQty: 1, unitCost: 8 }],
+    });
+    expect(po.items[0]).toMatchObject({ unitName: "Box", unitSize: 100, orderedQty: 1, unitCost: 8 });
+    expect(po.totalCost).toBe(8);
+    await PurchaseService.receiveStock({
+      purchaseId: po.id,
+      receivedItems: [{ medicineId: med.id, qty: 1, batchNumber: "PCM-B", expiryDate: "2028-01-01" }],
+    });
+    const batchB = await prisma.medicineBatch.findFirstOrThrow({ where: { medicineId: med.id, batchNumber: "PCM-B" } });
+    expect(batchB.quantity).toBe(100);
+    expect(batchB.costPrice).toBe(8);
+
+    // 2 strips (20 tablets: 15 from PCM-A, 5 from PCM-B) and 3 loose tablets.
+    const sale = await SalesService.createSale({
+      items: [
+        { medicineId: med.id, quantity: 2, sellUnitId: strip.id },
+        { medicineId: med.id, quantity: 3 },
+      ],
+      paymentMethod: "Cash",
+      amountPaid: 100,
+    });
+    expect(sale.subtotal).toBe(3.6);
+    const stripLine = sale.items.find((i) => i.unitName === "Strip")!;
+    const tabletLine = sale.items.find((i) => i.unitName === "Tablet")!;
+    expect(stripLine).toMatchObject({ quantity: 2, baseQuantity: 20, unitPrice: 1.5, total: 3 });
+    expect(tabletLine).toMatchObject({ quantity: 3, baseQuantity: 3, unitPrice: 0.2, total: 0.6 });
+    expect(sale.items).toHaveLength(2);
+
+    const rows = await prisma.saleItem.findMany({ where: { saleId: sale.id } });
+    expect(rows.reduce((s, r) => s + r.subtotal, 0)).toBe(360);
+    expect(rows.reduce((s, r) => s + r.quantity, 0)).toBe(23);
+    const stockAfterSale = await prisma.medicineBatch.findMany({ where: { medicineId: med.id }, orderBy: { batchNumber: "asc" } });
+    expect(stockAfterSale.map((b) => b.quantity)).toEqual([0, 92]);
+
+    // Not enough stock for 10 strips (100 tablets); the message shows stock in packs.
+    await expect(
+      SalesService.createSale({
+        items: [{ medicineId: med.id, quantity: 10, sellUnitId: strip.id }],
+        paymentMethod: "Cash",
+        amountPaid: 100,
+      })
+    ).rejects.toThrow(/Available: 9 Strip \+ 2 Tablet/);
+
+    // Returns are listed and processed per sold line.
+    const eligible = (await SalesService.getReturnsData({})).eligibleSales.find((s) => s.id === sale.id)!;
+    expect(eligible.items.map((i) => `${i.unitName}:${i.returnableQty}`).sort()).toEqual(["Strip:2", "Tablet:3"]);
+    const ret = await SalesService.processReturn({
+      saleId: sale.id,
+      items: [{ medicineId: med.id, medicineName: med.name, unitName: "Strip", unitSize: 10, quantity: 1 }],
+      reason: "Sealed strip returned",
+      restock: true,
+    });
+    const ratio = sale.total / sale.subtotal;
+    expect(ret.totalRefund).toBeCloseTo(Math.round(150 * ratio) / 100, 2);
+    expect(ret.items[0]).toMatchObject({ unitName: "Strip", unitSize: 10, quantity: 1 });
+    const totalStock = (await prisma.medicineBatch.findMany({ where: { medicineId: med.id } })).reduce((s, b) => s + b.quantity, 0);
+    expect(totalStock).toBe(102);
+
+    await expect(
+      SalesService.processReturn({
+        saleId: sale.id,
+        items: [{ medicineId: med.id, medicineName: med.name, unitName: "Strip", unitSize: 10, quantity: 2 }],
+        reason: "Too many",
+        restock: true,
+      })
+    ).rejects.toThrow(/only 1 Strip remain returnable/);
+
+    // A pack that was removed from the medicine can no longer be sold.
+    await MedicineService.update(med.id, { sellUnits: [{ id: box.id, name: "Box", baseQuantity: 100, sellingPrice: 12 }] });
+    await expect(
+      SalesService.createSale({
+        items: [{ medicineId: med.id, quantity: 1, sellUnitId: strip.id }],
+        paymentMethod: "Cash",
+        amountPaid: 100,
+      })
+    ).rejects.toThrow(/no longer available/i);
+  });
+
+  it("60. Splits a medicine stocked by the strip into tablets and keeps past sales, returns and stock consistent", async () => {
+    await AuthenticationService.login({ username: "admin", password: adminPassword });
+    const prisma = await getPrisma();
+
+    const med = await MedicineService.create({
+      name: "Ibuprofen 400mg (split)",
+      genericName: "Ibuprofen",
+      categoryName: "Analgesics",
+      dosageForm: "Tablet",
+      unit: "Strip",
+      costPrice: 2,
+      sellingPrice: 3,
+      reorderLevel: 5,
+      initialBatch: { batchNumber: "IBU-A", quantity: 10, expiryDate: "2028-03-01" },
+    });
+    const before = await SalesService.createSale({
+      items: [{ medicineId: med.id, quantity: 2 }],
+      paymentMethod: "Cash",
+      amountPaid: 100,
+    });
+    expect(before.items[0]).toMatchObject({ unitName: "Strip", quantity: 2, unitPrice: 3, total: 6 });
+
+    await expect(
+      MedicineService.changeBaseUnit(med.id, { newUnit: "Strip", perCurrentUnit: 10, newSellingPrice: 0.4 })
+    ).rejects.toThrow(/different/i);
+
+    const split = await MedicineService.changeBaseUnit(med.id, {
+      newUnit: "Tablet",
+      perCurrentUnit: 10,
+      newSellingPrice: 0.4,
+    });
+    expect(split).toMatchObject({ unit: "Tablet", sellingPrice: 0.4, costPrice: 0.2, reorderLevel: 50 });
+    expect(split.sellUnits).toEqual([expect.objectContaining({ name: "Strip", baseQuantity: 10, sellingPrice: 3 })]);
+    expect(split.batches[0]).toMatchObject({ quantity: 80, costPrice: 0.2 });
+
+    // The earlier receipt still reads "2 Strip at 3.00".
+    const receipt = await SalesService.getById(before.id);
+    expect(receipt.items[0]).toMatchObject({ unitName: "Strip", quantity: 2, baseQuantity: 20, unitPrice: 3, total: 6 });
+
+    // Returning a strip from that earlier sale puts 10 tablets back.
+    await SalesService.processReturn({
+      saleId: before.id,
+      items: [{ medicineId: med.id, medicineName: med.name, unitName: "Strip", unitSize: 10, quantity: 1 }],
+      reason: "Sealed strip returned",
+      restock: true,
+    });
+    let batch = await prisma.medicineBatch.findFirstOrThrow({ where: { medicineId: med.id } });
+    expect(batch.quantity).toBe(90);
+
+    // Now loose tablets and strips can both be sold.
+    const strip = split.sellUnits[0];
+    const after = await SalesService.createSale({
+      items: [
+        { medicineId: med.id, quantity: 5 },
+        { medicineId: med.id, quantity: 1, sellUnitId: strip.id },
+      ],
+      paymentMethod: "Cash",
+      amountPaid: 100,
+    });
+    expect(after.subtotal).toBe(5);
+    batch = await prisma.medicineBatch.findFirstOrThrow({ where: { medicineId: med.id } });
+    expect(batch.quantity).toBe(75);
+
+    // Stock movements were rescaled too, so history matches the batch.
+    const movements = await prisma.stockMovement.findMany({ where: { medicineId: med.id }, orderBy: { createdAt: "asc" } });
+    expect(movements.reduce((s, m) => s + m.quantity, 0)).toBe(75);
+  });
+
+  it("61. Keeps dashboard cashflow, P&L returns, customer spend and unit names correct", async () => {
+    const admin = await AuthenticationService.login({ username: "admin", password: adminPassword });
+    const prisma = await getPrisma();
+
+    // Opening balances, transfers between accounts and unpaid entries do not move the dashboard cashflow.
+    const cashflow = async () => (await ReportService.getDashboardOverview({ all: true })).kpis.cashflowBalance;
+    const start = await cashflow();
+    await ExpenseService.setOpeningBalances({ balances: [{ paymentMethod: "Cash", amount: 500 }], note: "Float" });
+    await ExpenseService.transferFunds({ fromMethod: "Cash", toMethod: "Mobile Money", amount: 100 });
+    await ExpenseService.create({ type: "expense", title: "Rent", category: "Rent", amount: 50, status: "Outstanding" });
+    expect(await cashflow()).toBeCloseTo(start, 2);
+    await ExpenseService.create({ type: "income", title: "Consult", category: "Consultation", amount: 20, status: "Paid" });
+    expect(await cashflow()).toBeCloseTo(start + 20, 2);
+
+    // A refund is taken off revenue without its tax, and restocked packs credit COGS by their base units.
+    await SettingsService.update({ taxRate: 10 }, admin);
+    try {
+      const customer = await CustomerService.create({ fullName: "Refund Patient", phone: "0245556666" });
+      const med = await MedicineService.create({
+        name: "Amoxicillin 250mg (packs)",
+        genericName: "Amoxicillin",
+        categoryName: "Analgesics",
+        dosageForm: "Capsule",
+        unit: "Capsule",
+        costPrice: 0.3,
+        sellingPrice: 0.5,
+        sellUnits: [{ name: "Blister", baseQuantity: 10, sellingPrice: 4 }],
+        initialBatch: { batchNumber: "AMX-A", quantity: 50, expiryDate: "2028-06-01" },
+      });
+      const blister = med.sellUnits[0];
+      const sale = await SalesService.createSale({
+        customerId: customer.id,
+        items: [{ medicineId: med.id, quantity: 2, sellUnitId: blister.id }],
+        paymentMethod: "Cash",
+        amountPaid: 100,
+      });
+      expect(sale.subtotal).toBe(8);
+      expect(sale.total).toBeCloseTo(8.8, 2);
+
+      const before = (await ExpenseService.getAccountingOverview({})).profitLoss;
+      const ret = await SalesService.processReturn({
+        saleId: sale.id,
+        items: [{ medicineId: med.id, medicineName: med.name, unitName: "Blister", unitSize: 10, quantity: 1 }],
+        reason: "Unopened blister",
+        restock: true,
+      });
+      expect(ret.totalRefund).toBeCloseTo(4.4, 2);
+      const after = (await ExpenseService.getAccountingOverview({})).profitLoss;
+      expect(after.salesReturns - before.salesReturns).toBeCloseTo(4, 2);
+      expect(after.restockedCogsCredit - before.restockedCogsCredit).toBeCloseTo(3, 2);
+
+      // The customers report counts what the customer kept, not what was first charged.
+      const report = await ReportService.getCustomersReport({ search: "Refund Patient" });
+      const row = report.records.find((r) => r.id === customer.id)!;
+      expect(row.totalSpend).toBeCloseTo(4.4, 2);
+
+      // A unit used only as a pack counts as in use, and renaming it renames the pack.
+      const unitOption = await prisma.masterOption.findFirstOrThrow({ where: { kind: "unit", name: "Blister" } });
+      const renamed = await MedicineService.updateMasterOption(unitOption.id, { name: "Blister Pack" });
+      expect(renamed.usageCount).toBeGreaterThanOrEqual(1);
+      const packs = await prisma.medicineSellUnit.findMany({ where: { medicineId: med.id } });
+      expect(packs.map((p) => p.name)).toEqual(["Blister Pack"]);
+    } finally {
+      await SettingsService.update({ taxRate: 0 }, admin);
+    }
+
+    // The movements screen can filter prescription dispensing.
+    const dispensed = await InventoryService.getMovementsCatalog({ type: "dispense", pageSize: 100 });
+    expect(dispensed.movements.length).toBeGreaterThan(0);
+    expect(dispensed.movements.every((m) => m.type === "dispense")).toBe(true);
+  });
+
+  it("62. Auto-generates batch numbers, edits batches from the medicine form, and adjusts a medicine with no batches", async () => {
+    await AuthenticationService.login({ username: "admin", password: adminPassword });
+
+    // Opening stock without a batch number gets a generated one.
+    const med = await MedicineService.create({
+      name: "Batchless Paracetamol", genericName: "Paracetamol", categoryName: "Antibiotics", dosageForm: "Tablet",
+      unit: "Strip", costPrice: 2, sellingPrice: 3, initialBatch: { quantity: 10, expiryDate: "2029-01-31" },
+    });
+    expect(med.batches).toHaveLength(1);
+    expect(med.batches[0].batchNumber).toMatch(/^B\d{8}$/);
+
+    // Edit the batch number, expiry and quantity, and add a new batch, from the medicine form.
+    const b = med.batches[0];
+    await MedicineService.update(med.id, {
+      batches: [
+        { id: b.id, batchNumber: "PCM-001", expiryDate: "2029-06-30", quantity: 7, originalQuantity: 10 },
+        { batchNumber: "", expiryDate: "2030-01-31", quantity: 5 },
+      ],
+      stockReason: "Recount",
+    });
+    const edited = await MedicineService.getById(med.id);
+    expect(edited.batches.map((x) => [x.batchNumber, x.expiryDate, x.quantity])).toEqual([
+      ["PCM-001", "2029-06-30", 7],
+      [expect.stringMatching(/^B\d{8}$/), "2030-01-31", 5],
+    ]);
+    expect(edited.name).toBe("Batchless Paracetamol");
+    const moves = (await InventoryService.getMovements()).filter((m) => m.medicineId === med.id && m.type === "adjustment");
+    expect(moves.map((m) => m.quantityChange).sort()).toEqual([-3, 5]);
+
+    // A stale quantity (stock changed since the form was opened) is refused; duplicate batch numbers too.
+    await expect(
+      MedicineService.update(med.id, { batches: [{ id: b.id, batchNumber: "PCM-001", expiryDate: "2029-06-30", quantity: 1, originalQuantity: 10 }] })
+    ).rejects.toThrow(/changed/i);
+    await expect(
+      MedicineService.update(med.id, { batches: [{ id: edited.batches[1].id, batchNumber: "PCM-001", expiryDate: "2030-01-31", quantity: 5 }] })
+    ).rejects.toThrow(/already exists/i);
+
+    // A medicine with no batches is listed for adjustment and can receive stock as a new batch.
+    const empty = await MedicineService.create({
+      name: "Empty Ointment", genericName: "Ointment", categoryName: "Antibiotics", dosageForm: "Cream",
+      unit: "Tube", costPrice: 4, sellingPrice: 6,
+    });
+    const adj = await InventoryService.getAdjustmentsData();
+    expect(adj.medicines.some((m) => m.id === empty.id && m.batches.length === 0)).toBe(true);
+    await expect(
+      InventoryService.adjustStock({ medicineId: empty.id, newBatch: { expiryDate: "2029-01-01" }, delta: -2, reason: "Bad" })
+    ).rejects.toThrow(/increase/i);
+    await InventoryService.adjustStock({ medicineId: empty.id, newBatch: { expiryDate: "2029-03-31" }, delta: 12, reason: "Found stock" });
+    const filled = await MedicineService.getById(empty.id);
+    expect(filled.batches).toHaveLength(1);
+    expect(filled.batches[0].quantity).toBe(12);
+    expect(filled.batches[0].costPrice).toBe(4);
+  });
+
+  it("63. Requires an expiry date unless the medicine is marked as not expiring; such stock is sold last and never flagged", async () => {
+    await AuthenticationService.login({ username: "admin", password: adminPassword });
+    const sup = await SupplierService.create({ name: "Supplies Depot", contactPerson: "Ama", phone: "+233 20 000 0063" });
+
+    // A forgotten expiry date is rejected everywhere stock is added for an ordinary medicine.
+    await expect(
+      MedicineService.create({
+        name: "Forgot Expiry Syrup", genericName: "Test", categoryName: "Antibiotics", dosageForm: "Syrup",
+        unit: "Bottle", costPrice: 5, sellingPrice: 8, initialBatch: { quantity: 4, expiryDate: "" },
+      })
+    ).rejects.toThrow(/expiry date/i);
+    const drug = await MedicineService.create({
+      name: "Expiring Drops", genericName: "Drops", categoryName: "Antibiotics", dosageForm: "Drops",
+      unit: "Bottle", costPrice: 5, sellingPrice: 8,
+    });
+    await expect(
+      InventoryService.adjustStock({ medicineId: drug.id, newBatch: { expiryDate: "" }, delta: 3, reason: "Found" })
+    ).rejects.toThrow(/expiry date/i);
+    await expect(
+      MedicineService.update(drug.id, { batches: [{ batchNumber: "", expiryDate: "", quantity: 3 }] })
+    ).rejects.toThrow(/expiry date/i);
+    const drugPo = await PurchaseService.create({ supplierId: sup.id, items: [{ medicineId: drug.id, orderedQty: 2, unitCost: 5 }], paidAmount: 10 });
+    await expect(
+      PurchaseService.receiveStock({ purchaseId: drugPo.id, receivedItems: [{ medicineId: drug.id, qty: 2, batchNumber: "DRP-1", expiryDate: "" }] })
+    ).rejects.toThrow(/expiry date/i);
+    expect((await MedicineService.getById(drug.id)).batches).toHaveLength(0);
+
+    // A product marked "does not expire" takes stock with no expiry date (any date sent is ignored).
+    const med = await MedicineService.create({
+      name: "Crepe Bandage 10cm", genericName: "Bandage", categoryName: "Medical Supplies", dosageForm: "Bandage",
+      unit: "Piece", costPrice: 3, sellingPrice: 5, noExpiry: true, initialBatch: { quantity: 6, expiryDate: "" },
+    });
+    expect(med.noExpiry).toBe(true);
+    expect(med.batches[0].expiryDate).toBe("");
+    await InventoryService.adjustStock({ medicineId: med.id, newBatch: { batchNumber: "BND-2", expiryDate: "2030-01-31" }, delta: 4, reason: "Found" });
+    const both = await MedicineService.getById(med.id);
+    expect(both.batches.map((b) => b.expiryDate)).toEqual(["", ""]);
+    const catalog = (await MedicineService.getAll()).find((m) => m.id === med.id)!;
+    expect(catalog.sellableStock).toBe(10);
+    expect(catalog.nextExpiryDate).toBeNull();
+
+    // Never flagged as expiring or expired; shown with no date and no days remaining.
+    const expiring = await InventoryService.getExpiringOverview({ days: 365 });
+    expect(expiring.items.some((i) => i.medicineId === med.id)).toBe(false);
+    const batches = await InventoryService.getBatchesCatalog({ search: "Crepe Bandage", pageSize: 100 });
+    expect(batches.batches.every((b) => b.expiryDate === "" && b.status === "healthy" && b.daysUntilExpiry === null)).toBe(true);
+    const report = await ReportService.getExpiryReport({ status: "all" });
+    const reported = report.batches.find((b) => b.medicineId === med.id);
+    expect(reported?.status).toBe("healthy");
+    expect(reported?.daysRemaining).toBeNull();
+
+    const po = await PurchaseService.create({ supplierId: sup.id, items: [{ medicineId: med.id, orderedQty: 3, unitCost: 3 }], paidAmount: 9 });
+    await PurchaseService.receiveStock({ purchaseId: po.id, receivedItems: [{ medicineId: med.id, qty: 3, batchNumber: "BND-PO", expiryDate: "" }] });
+    const received = (await MedicineService.getById(med.id)).batches.find((b) => b.batchNumber === "BND-PO")!;
+    expect(received.expiryDate).toBe("");
+
+    // Unmarking "does not expire" is refused while stock on hand has no expiry date...
+    await expect(MedicineService.update(med.id, { noExpiry: false })).rejects.toThrow(/expiry dates/i);
+    // ...and allowed once every batch is given a real date in the same save.
+    const current = await MedicineService.getById(med.id);
+    await MedicineService.update(med.id, {
+      noExpiry: false,
+      batches: current.batches.map((b) => ({ id: b.id, batchNumber: b.batchNumber, expiryDate: "2031-05-31", quantity: b.quantity })),
+    });
+    const dated = await MedicineService.getById(med.id);
+    expect(dated.noExpiry).toBe(false);
+    expect(dated.batches.every((b) => b.expiryDate === "2031-05-31")).toBe(true);
+  });
+
+  it("64. Locks the stock unit once stock exists, values stock the same everywhere, and restocks partial returns into the right batches", async () => {
+    await AuthenticationService.login({ username: "admin", password: adminPassword });
+    const med = await MedicineService.create({
+      name: "Two Batch Tabs", genericName: "Tabs", categoryName: "Analgesics", dosageForm: "Tablet",
+      unit: "Strip", costPrice: 2, sellingPrice: 4, initialBatch: { batchNumber: "TB-A", quantity: 3, expiryDate: "2029-01-31" },
+    });
+    await InventoryService.adjustStock({ medicineId: med.id, newBatch: { batchNumber: "TB-B", expiryDate: "2030-01-31" }, delta: 5, reason: "Found" });
+
+    // Relabelling the unit would turn 8 Strips into 8 Tablets: refused once stock exists.
+    await expect(MedicineService.update(med.id, { unit: "Tablet" })).rejects.toThrow(/cannot be changed/i);
+    await MedicineService.update(med.id, { unit: "Strip", name: "Two Batch Tabs" }); // same unit is fine
+    const fresh = await MedicineService.create({
+      name: "Unit Free Caps", genericName: "Caps", categoryName: "Analgesics", dosageForm: "Capsule", unit: "Strip", costPrice: 1, sellingPrice: 2,
+    });
+    expect((await MedicineService.update(fresh.id, { unit: "Box" })).unit).toBe("Box"); // no stock or history yet
+
+    // After a price change, every screen values the stock at today's price.
+    await MedicineService.update(med.id, { sellingPrice: 6 });
+    const inv = (await InventoryService.getStockOverview({ search: "Two Batch Tabs" })).items.find((i) => i.id === med.id)!;
+    const cat = (await MedicineService.getAll()).find((m) => m.id === med.id)!;
+    expect(inv.stockRetailValue).toBe(48);
+    expect(cat.sellableStock * cat.sellingPrice).toBe(48);
+    const report = await ReportService.getInventoryReport({ search: "Two Batch Tabs" });
+    expect(report.items.find((i) => i.id === med.id)?.retailValue).toBe(48);
+
+    // Sell 5 (3 from TB-A, 2 from TB-B), then return 2 and 3: each batch gets back exactly what it gave.
+    const sale = await SalesService.createSale({
+      customerName: "Walk-in", items: [{ medicineId: med.id, quantity: 5 }], discount: 0, paymentMethod: "Cash", amountPaid: 30,
+    });
+    for (const qty of [2, 3]) {
+      await SalesService.processReturn({
+        saleId: sale.id, items: [{ medicineId: med.id, medicineName: med.name, quantity: qty }], reason: "Unopened", restock: true,
+      });
+    }
+    const after = await MedicineService.getById(med.id);
+    expect(after.batches.map((b) => [b.batchNumber, b.quantity])).toEqual([["TB-A", 3], ["TB-B", 5]]);
+  });
+
+  it("65. Account balances follow the date filter: closing balance at period end, money in/out for the period only", async () => {
+    await AuthenticationService.login({ username: "admin", password: adminPassword });
+    const ymd = (offsetDays: number) => new Date(Date.now() + offsetDays * 86400000).toISOString().slice(0, 10);
+    const allTime = await ExpenseService.getAccountingOverview({});
+    const cash = (o: typeof allTime) => o.paymentBreakdown.find((c) => c.method === "Cash")!;
+    expect(cash(allTime).transactionCount).toBeGreaterThan(0);
+
+    // A period after today: nothing moved in it, it starts and ends at today's balance.
+    const future = await ExpenseService.getAccountingOverview({ dateFrom: ymd(10), dateTo: ymd(20) });
+    expect(cash(future).transactionCount).toBe(0);
+    expect(cash(future).collectedInflow).toBe(0);
+    expect(cash(future).settledOutflow).toBe(0);
+    expect(cash(future).startBalance).toBeCloseTo(cash(allTime).netSettled, 2);
+    expect(cash(future).netSettled).toBeCloseTo(cash(allTime).netSettled, 2);
+
+    // A period ending before today: no balance yet (all test data is dated today).
+    const past = await ExpenseService.getAccountingOverview({ dateFrom: ymd(-20), dateTo: ymd(-10) });
+    expect(cash(past).transactionCount).toBe(0);
+    expect(cash(past).netSettled).toBe(0);
+
+    // Today only: the same movements as all time (everything happened today), starting from zero.
+    const today = await ExpenseService.getAccountingOverview({ dateFrom: ymd(0), dateTo: ymd(0) });
+    expect(cash(today).startBalance).toBe(0);
+    expect(cash(today).transactionCount).toBe(cash(allTime).transactionCount);
+    expect(cash(today).netSettled).toBeCloseTo(cash(allTime).netSettled, 2);
+  });
+
+  it("66. Daily cash drawer: Cash starts at zero each day, closes automatically, and records counted shortages", async () => {
+    await AuthenticationService.login({ username: "admin", password: adminPassword });
+    const prisma = await getPrisma();
+    const ymd = (offsetDays: number) => new Date(Date.now() + offsetDays * 86400000).toISOString().slice(0, 10);
+    const cash = (o: Awaited<ReturnType<typeof ExpenseService.getAccountingOverview>>) =>
+      o.paymentBreakdown.find((c) => c.method === "Cash")! as (typeof o.paymentBreakdown)[number] & {
+        drawerMode?: boolean; takenOut?: number; shortage?: number;
+      };
+
+    // Fresh installs start the daily drawer straight away.
+    const initial = await ExpenseService.getAccountingOverview({});
+    expect(initial.cashDrawer.enabled).toBe(true);
+    expect(cash(initial).drawerMode).toBe(true);
+
+    // Start the drawer 3 days ago and put a cash income on 2 days ago: it was taken out at that night's close.
+    await prisma.pharmacySettings.update({ where: { id: "default" }, data: { cashDrawerResetSince: ymd(-3), cashDrawerFloat: 0 } });
+    const income = await ExpenseService.create({ type: "income", title: "BP checks", category: "Clinical Services", amount: 120, paymentMethod: "Cash", status: "Paid" });
+    const incomeId = String((income as { id?: string }).id ?? "").replace(/^(pay|exp):/, "");
+    const moved = await prisma.payment.updateMany({ where: { id: incomeId }, data: { createdAt: new Date(`${ymd(-2)}T10:00:00.000Z`) } });
+    expect(moved.count).toBe(1);
+
+    const twoDaysAgo = await ExpenseService.getAccountingOverview({ dateFrom: ymd(-2), dateTo: ymd(-2) });
+    expect(cash(twoDaysAgo).collectedInflow).toBe(120);
+    expect(cash(twoDaysAgo).takenOut).toBe(120);
+    expect(cash(twoDaysAgo).netSettled).toBe(0);
+
+    // Today: everything taken in today is still in the drawer.
+    const todayView = await ExpenseService.getAccountingOverview({ dateFrom: ymd(0), dateTo: ymd(0) });
+    const todayDay = todayView.cashDrawer.today!;
+    expect(todayDay.closed).toBe(false);
+    expect(cash(todayView).startBalance).toBe(0);
+    expect(cash(todayView).netSettled).toBeCloseTo(todayDay.expected, 2);
+
+    // Close today by hand: counted 10 less than expected, leave 5 as float.
+    await ExpenseService.closeCashDay({ date: ymd(0), counted: todayDay.expected - 10, floatLeft: 5, note: "Short at close" });
+    const closed = await ExpenseService.getAccountingOverview({ dateFrom: ymd(0), dateTo: ymd(0) });
+    expect(cash(closed).shortage).toBeCloseTo(10, 2);
+    expect(cash(closed).netSettled).toBe(5);
+    expect(cash(closed).takenOut).toBeCloseTo(todayDay.expected - 10 - 5, 2);
+
+    // Other accounts keep running balances.
+    expect(closed.paymentBreakdown.filter((c) => c.method !== "Cash").every((c) => !(c as { drawerMode?: boolean }).drawerMode)).toBe(true);
+
+    // Validation and permissions: no future days, no days before the drawer began; cashiers may close, not change settings.
+    await expect(ExpenseService.closeCashDay({ date: ymd(1), floatLeft: 0 })).rejects.toThrow(/future/i);
+    await expect(ExpenseService.closeCashDay({ date: ymd(-10), floatLeft: 0 })).rejects.toThrow(/started/i);
+    await AuthenticationService.login({ username: "cashier1", password: "CashierPassword!23" });
+    await ExpenseService.closeCashDay({ date: ymd(0), counted: null, floatLeft: 0 });
+    await expect(ExpenseService.updateCashDrawerSettings({ enabled: false, defaultFloat: 0 })).rejects.toThrow(/not permitted/i);
+    await AuthenticationService.login({ username: "admin", password: adminPassword });
+
+    // Turning it off brings back the running balance; turning it on again starts from today.
+    await ExpenseService.updateCashDrawerSettings({ enabled: false, defaultFloat: 0 });
+    const off = await ExpenseService.getAccountingOverview({});
+    expect(off.cashDrawer.enabled).toBe(false);
+    expect(cash(off).drawerMode).toBeUndefined();
+    const on = await ExpenseService.updateCashDrawerSettings({ enabled: true, defaultFloat: 20 });
+    expect(on.since).toBe(ymd(0));
+  });
+
+  it("67. Adjust Balance: matches an account to its real balance, and only charges and interest touch Profit & Loss", async () => {
+    await AuthenticationService.login({ username: "admin", password: adminPassword });
+    const card = async (method: string) =>
+      (await ExpenseService.getAccountingOverview({})).paymentBreakdown.find((c) => c.method === method)!;
+    const pl = async () => (await ExpenseService.getAccountingOverview({})).profitLoss;
+
+    const bank0 = (await card("Bank Transfer")).currentBalance;
+    const pl0 = await pl();
+
+    // Owner put 500 into the bank: balance up, Profit & Loss unchanged.
+    const dep = await ExpenseService.adjustBalance({ paymentMethod: "Bank Transfer", actualBalance: bank0 + 500, reason: "owner-deposit", note: "Capital" });
+    expect(dep.difference).toBe(500);
+    expect((await card("Bank Transfer")).currentBalance).toBeCloseTo(bank0 + 500, 2);
+    const pl1 = await pl();
+    expect(pl1.otherIncome).toBeCloseTo(pl0.otherIncome, 2);
+    expect(pl1.totalOperatingExpenses).toBeCloseTo(pl0.totalOperatingExpenses, 2);
+
+    // Owner took 200 out: balance down, Profit & Loss unchanged.
+    await ExpenseService.adjustBalance({ paymentMethod: "Bank Transfer", actualBalance: bank0 + 300, reason: "owner-withdrawal" });
+    expect((await card("Bank Transfer")).currentBalance).toBeCloseTo(bank0 + 300, 2);
+    expect((await pl()).totalOperatingExpenses).toBeCloseTo(pl0.totalOperatingExpenses, 2);
+
+    // Bank charges of 15 are an expense; interest of 4 is income.
+    await ExpenseService.adjustBalance({ paymentMethod: "Bank Transfer", actualBalance: bank0 + 285, reason: "charges" });
+    await ExpenseService.adjustBalance({ paymentMethod: "Bank Transfer", actualBalance: bank0 + 289, reason: "interest" });
+    const pl2 = await pl();
+    expect(pl2.totalOperatingExpenses).toBeCloseTo(pl0.totalOperatingExpenses + 15, 2);
+    expect(pl2.otherIncome).toBeCloseTo(pl0.otherIncome + 4, 2);
+    expect((await card("Bank Transfer")).currentBalance).toBeCloseTo(bank0 + 289, 2);
+
+    // A correction works either way and stays out of Profit & Loss.
+    await ExpenseService.adjustBalance({ paymentMethod: "Bank Transfer", actualBalance: bank0 + 280, reason: "correction", note: "Unknown" });
+    expect((await card("Bank Transfer")).currentBalance).toBeCloseTo(bank0 + 280, 2);
+    expect((await pl()).totalOperatingExpenses).toBeCloseTo(pl0.totalOperatingExpenses + 15, 2);
+
+    // Wrong direction, no difference, and cashiers are refused.
+    await expect(
+      ExpenseService.adjustBalance({ paymentMethod: "Bank Transfer", actualBalance: bank0, reason: "owner-deposit" })
+    ).rejects.toThrow(/lower/i);
+    await expect(
+      ExpenseService.adjustBalance({ paymentMethod: "Bank Transfer", actualBalance: bank0 + 280, reason: "correction" })
+    ).rejects.toThrow(/nothing to adjust/i);
+    await AuthenticationService.login({ username: "cashier1", password: "CashierPassword!23" });
+    await expect(
+      ExpenseService.adjustBalance({ paymentMethod: "Bank Transfer", actualBalance: 1, reason: "correction" })
+    ).rejects.toThrow(/not permitted/i);
+    await AuthenticationService.login({ username: "admin", password: adminPassword });
+
+    // With the daily drawer, adjusting Cash sets today's drawer.
+    const cashNow = (await card("Cash")).currentBalance;
+    await ExpenseService.adjustBalance({ paymentMethod: "Cash", actualBalance: cashNow + 50, reason: "owner-deposit", note: "Change for the till" });
+    expect((await card("Cash")).currentBalance).toBeCloseTo(cashNow + 50, 2);
+
+    // Owner money moved is not business cash flow in the financial report.
+    const fin = await ReportService.getFinancialReport({});
+    const today = new Date().toISOString().slice(0, 10);
+    const todayFlow = fin.dailyCashflowSeries.find((d) => d.date === today);
+    const ownerRows = fin.entries.filter((e) => e.category === "Owner Deposit" || e.category === "Owner Withdrawal");
+    expect(ownerRows.length).toBeGreaterThan(0);
+    const withoutOwner = fin.entries.filter(
+      (e) => e.date === today && !["Owner Deposit", "Owner Withdrawal", "Balance Correction", "Opening Balance", "Account Transfer"].includes(e.category)
+    );
+    expect(todayFlow?.count ?? 0).toBe(withoutOwner.length);
+  });
 });

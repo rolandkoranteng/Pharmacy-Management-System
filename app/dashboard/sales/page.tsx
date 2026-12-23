@@ -337,7 +337,7 @@ export default function SalesHistoryPage() {
                     <td className="p-3.5 font-medium text-gray-900 dark:text-slate-100">{sale.customerName}</td>
                     <td className="p-3.5 text-xs text-gray-500 dark:text-slate-400">{sale.cashierName ?? "—"}</td>
                     <td className="p-3.5 text-xs text-gray-500 dark:text-slate-400">
-                      {sale.items.reduce((s, i) => s + i.quantity, 0)} unit(s)
+                      {sale.items.length} item{sale.items.length === 1 ? "" : "s"}
                     </td>
                     <td className="p-3.5 text-xs text-gray-600 dark:text-slate-300">{sale.paymentMethod}</td>
                     <td className="p-3.5">

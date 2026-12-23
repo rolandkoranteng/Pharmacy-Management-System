@@ -21,6 +21,7 @@ import {
   StatusBadge,
   TabLinks,
   formatDateShort,
+  formatExpiry,
   formatMoney,
   panelClass,
   secondaryBtnClass,
@@ -326,7 +327,8 @@ type ExpiryReportPayload = {
     batchNumber: string;
     quantity: number;
     expiryDate: string;
-    daysRemaining: number;
+    /** null when the item does not expire. */
+    daysRemaining: number | null;
     status: "expired" | "expiring" | "healthy";
     costValue: number;
     retailValue: number;
@@ -582,7 +584,7 @@ export function ReportsView({ kind }: { kind: ReportKind }) {
         `"Summary","","Flagged ${s.flaggedBatchCount} batches","","${s.atRiskUnits}","","","${s.atRiskCostValue.toFixed(2)}","Expired ${s.expiredBatchCount} / Expiring ${s.expiringSoonBatchCount}"`,
         ...expiryReport.batches.map(
           (b) =>
-            `"Batch","${b.batchNumber}","${b.medicineName.replace(/"/g, '""')}","${b.category}","${b.quantity}","${b.expiryDate}","${b.daysRemaining}","${b.costValue.toFixed(2)}","${b.status}"`
+            `"Batch","${b.batchNumber}","${b.medicineName.replace(/"/g, '""')}","${b.category}","${b.quantity}","${b.expiryDate || "No expiry"}","${b.daysRemaining ?? ""}","${b.costValue.toFixed(2)}","${b.status}"`
         ),
       ];
       downloadCsvLines(`pharmacare-expiry-report.csv`, lines);
@@ -1878,10 +1880,12 @@ export function ReportsView({ kind }: { kind: ReportKind }) {
                         <td className="p-3.5 font-mono text-gray-700 dark:text-slate-300">{b.batchNumber}</td>
                         <td className="p-3.5 text-gray-500 dark:text-slate-400">{b.category}</td>
                         <td className="p-3.5 text-gray-600 dark:text-slate-300">
-                          {formatDateShort(b.expiryDate)}{" "}
-                          <span className="text-[11px] text-gray-400">
-                            ({b.daysRemaining <= 0 ? `${Math.abs(b.daysRemaining)}d ago` : `${b.daysRemaining}d`})
-                          </span>
+                          {formatExpiry(b.expiryDate)}
+                          {b.daysRemaining !== null && (
+                            <span className="text-[11px] text-gray-400">
+                              {" "}({b.daysRemaining <= 0 ? `${Math.abs(b.daysRemaining)}d ago` : `${b.daysRemaining}d`})
+                            </span>
+                          )}
                         </td>
                         <td className="p-3.5 text-right font-semibold tabular-nums text-gray-800 dark:text-slate-200">
                           {b.quantity} {b.unit}

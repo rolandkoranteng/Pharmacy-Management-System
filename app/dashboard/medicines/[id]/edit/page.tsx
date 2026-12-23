@@ -26,7 +26,7 @@ export default function EditMedicinePage({ params }: { params: Promise<{ id: str
       <PageHeader
         icon={<Pill className="h-5 w-5" />}
         title={`Edit ${med.name}`}
-        description="Update catalog specification, pricing, and reorder thresholds."
+        description="Update catalog specification, pricing, reorder thresholds, and stock batches."
         actions={
           <Link href={`/dashboard/medicines/${med.id}`} className={secondaryBtnClass}>
             <ArrowLeft className="h-4 w-4" /> Back to Details

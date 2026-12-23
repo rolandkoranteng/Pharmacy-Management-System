@@ -3,9 +3,10 @@ import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
 import {
   buildCreatedAtRange,
+  expiryToIso,
   fromPesewas,
+  hasExpiry,
   nextDocumentNumber,
-  parseDateInput,
   recordAudit,
   requireRole,
   requireSession,
@@ -13,6 +14,7 @@ import {
   toPesewas,
   type SessionUser,
 } from "./context";
+import { resolveBatchExpiry } from "./stock-batches";
 
 const CreatePurchaseSchema = z.object({
   supplierId: z.string().min(1),
@@ -20,7 +22,11 @@ const CreatePurchaseSchema = z.object({
     .array(
       z.object({
         medicineId: z.string().min(1),
+        /** Pack ordered in (MedicineSellUnit id). Omitted or null: the medicine's base unit. */
+        sellUnitId: z.string().min(1).optional().nullable(),
+        /** In the ordered unit, e.g. 5 boxes. */
         orderedQty: z.number().int().positive(),
+        /** Cost of one ordered unit, e.g. one box. */
         unitCost: z.number().nonnegative(),
       })
     )
@@ -34,9 +40,11 @@ const ReceivePurchaseSchema = z.object({
   receivedItems: z.array(
     z.object({
       medicineId: z.string().min(1),
+      /** In the purchase line's unit (e.g. boxes), not base units. */
       qty: z.number().int().positive(),
       batchNumber: z.string().trim().min(1),
-      expiryDate: z.string().min(4),
+      /** Required unless the medicine is marked noExpiry. */
+      expiryDate: z.string().trim().optional().default(""),
     })
   ),
 });
@@ -63,9 +71,11 @@ function mapPurchaseRow(p: {
   paymentStatus: string;
   items: Array<{
     medicineId: string;
-    medicine: { name: string };
+    medicine: { name: string; unit: string; noExpiry: boolean };
     quantity: number;
     receivedQty: number;
+    unitName: string;
+    unitSize: number;
     costPrice: number;
     batchNumber: string;
     expiryDate: Date | null;
@@ -93,11 +103,15 @@ function mapPurchaseRow(p: {
     items: p.items.map((i) => ({
       medicineId: i.medicineId,
       medicineName: i.medicine.name,
+      unitName: i.unitName || i.medicine.unit,
+      unitSize: Math.max(1, i.unitSize || 1),
       orderedQty: i.quantity,
       receivedQty: i.receivedQty,
       unitCost: fromPesewas(i.costPrice),
       batchNumber: i.batchNumber || undefined,
-      expiryDate: i.expiryDate ? i.expiryDate.toISOString().slice(0, 10) : undefined,
+      // "" for a received item that does not expire.
+      expiryDate: i.expiryDate ? expiryToIso(i.expiryDate) : undefined,
+      noExpiry: i.medicine.noExpiry,
     })),
   };
 }
@@ -182,7 +196,7 @@ export class PurchaseService {
       prisma.supplier.findMany({ orderBy: { name: "asc" } }),
       prisma.medicine.findMany({
         where: { isActive: true },
-        include: { batches: true, category: true },
+        include: { batches: true, category: true, sellUnits: { orderBy: { baseQuantity: "asc" } } },
         orderBy: { name: "asc" },
       }),
       prisma.masterOption.findMany({
@@ -213,6 +227,7 @@ export class PurchaseService {
         category: m.category.name,
         unit: m.unit,
         costPrice: fromPesewas(m.costPrice),
+        sellUnits: m.sellUnits.map((u) => ({ id: u.id, name: u.name, baseQuantity: u.baseQuantity })),
         reorderLevel: m.reorderLevel,
         currentStock: m.batches.reduce((sum, b) => sum + Math.max(0, b.quantity), 0),
       })),
@@ -255,7 +270,7 @@ export class PurchaseService {
       const medIds = Array.from(new Set(input.items.map((i) => i.medicineId)));
       const foundMeds = await tx.medicine.findMany({
         where: { id: { in: medIds }, isActive: true },
-        select: { id: true },
+        select: { id: true, name: true, unit: true, sellUnits: true },
       });
       if (foundMeds.length !== medIds.length) {
         throw new ServiceError("INVALID_MEDICINE", "One or more selected medicines are unavailable or archived.");
@@ -279,10 +294,23 @@ export class PurchaseService {
       });
 
       for (const item of input.items) {
+        const med = foundMeds.find((m) => m.id === item.medicineId)!;
+        let unitName = med.unit;
+        let unitSize = 1;
+        if (item.sellUnitId) {
+          const pack = med.sellUnits.find((u) => u.id === item.sellUnitId);
+          if (!pack) {
+            throw new ServiceError("INVALID_SELL_UNIT", `The selected pack is no longer available for ${med.name}.`);
+          }
+          unitName = pack.name;
+          unitSize = pack.baseQuantity;
+        }
         await tx.purchaseItem.create({
           data: {
             purchaseId: po.id,
             medicineId: item.medicineId,
+            unitName,
+            unitSize,
             quantity: item.orderedQty,
             receivedQty: 0,
             costPrice: toPesewas(item.unitCost),
@@ -336,35 +364,41 @@ export class PurchaseService {
       const lineState = po.items.map((i) => ({ ...i }));
 
       for (const rec of input.receivedItems) {
-        const expiryDate = parseDateInput(rec.expiryDate, `Expiry date for batch ${rec.batchNumber}`);
-        if (expiryDate <= now) {
+        const medLines = lineState.filter((l) => l.medicineId === rec.medicineId);
+        if (medLines.length === 0) {
+          throw new ServiceError("INVALID_RECEIPT_ITEM", "A received item is not part of this purchase order.");
+        }
+
+        const expiryDate = resolveBatchExpiry(
+          rec.expiryDate,
+          medLines[0].medicine.noExpiry,
+          `${medLines[0].medicine.name} (batch ${rec.batchNumber})`
+        );
+        if (hasExpiry(expiryDate) && expiryDate <= now) {
           throw new ServiceError(
             "EXPIRED_ON_RECEIPT",
             `Batch ${rec.batchNumber} has expiry date ${rec.expiryDate}, which has already passed. Expired stock cannot be received.`
           );
         }
 
-        const medLines = lineState.filter((l) => l.medicineId === rec.medicineId);
-        if (medLines.length === 0) {
-          throw new ServiceError("INVALID_RECEIPT_ITEM", "A received item is not part of this purchase order.");
-        }
-
+        // rec.qty is in the purchase line's unit (e.g. boxes); stock is added in base units.
         let toReceive = rec.qty;
         let delta = 0;
+        let pricingLine: (typeof medLines)[number] | null = null;
         for (const line of medLines) {
           if (toReceive <= 0) break;
           const take = Math.min(line.quantity - line.receivedQty, toReceive);
           if (take <= 0) continue;
+          pricingLine ??= line;
           line.receivedQty += take;
           toReceive -= take;
-          delta += take;
+          delta += take * Math.max(1, line.unitSize || 1);
           await tx.purchaseItem.update({
             where: { id: line.id },
             data: { receivedQty: line.receivedQty, batchNumber: rec.batchNumber, expiryDate },
           });
         }
-        if (delta <= 0) continue;
-        const pricingLine = medLines[0];
+        if (delta <= 0 || !pricingLine) continue;
 
         const existingBatch = await tx.medicineBatch.findUnique({
           where: {
@@ -383,7 +417,7 @@ export class PurchaseService {
           if (existingBatch.expiryDate.toISOString().slice(0, 10) !== expiryDate.toISOString().slice(0, 10)) {
             throw new ServiceError(
               "BATCH_EXPIRY_MISMATCH",
-              `Batch ${rec.batchNumber} already exists with expiry ${existingBatch.expiryDate.toISOString().slice(0, 10)}. ` +
+              `Batch ${rec.batchNumber} already exists with ${hasExpiry(existingBatch.expiryDate) ? `expiry ${expiryToIso(existingBatch.expiryDate)}` : "no expiry date"}. ` +
                 `Check the expiry date or use a different batch number.`
             );
           }
@@ -400,7 +434,8 @@ export class PurchaseService {
               batchNumber: rec.batchNumber,
               expiryDate,
               quantity: delta,
-              costPrice: pricingLine.costPrice,
+              // Batch cost is per base unit; the PO line's cost is per ordered unit (e.g. per box).
+              costPrice: Math.round(pricingLine.costPrice / Math.max(1, pricingLine.unitSize || 1)),
               sellingPrice: pricingLine.medicine.sellingPrice,
               supplierId: po.supplierId,
             },

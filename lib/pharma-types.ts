@@ -1,3 +1,15 @@
+/** A larger pack a medicine is also sold in, e.g. Strip = 10 tablets. */
+export type SellUnit = {
+  id: string;
+  name: string;
+  /** Base units (Medicine.unit) in one pack. */
+  baseQuantity: number;
+  sellingPrice: number;
+};
+
+/** A pack as entered on the medicine form; new packs have no id yet. */
+export type SellUnitDraft = Omit<SellUnit, "id"> & { id?: string };
+
 export type Medicine = {
   id: string;
   name: string;
@@ -6,22 +18,41 @@ export type Medicine = {
   barcode: string;
   category: string;
   dosageForm: string;
+  /** Base unit: stock, cost/selling price and reorder level are counted per this unit. */
   unit: string;
   costPrice: number;
   sellingPrice: number;
   reorderLevel: number;
   requiresPrescription: boolean;
+  /** The product does not expire (e.g. supplies): its batches carry no expiry date. */
+  noExpiry?: boolean;
   manufacturer: string;
   description: string;
   imageUrl?: string;
+  sellUnits?: SellUnit[];
 };
+
+/** Medicine fields sent when creating or updating a medicine. */
+export type MedicineInput = Omit<Medicine, "id" | "sellUnits"> & { sellUnits?: SellUnitDraft[] };
+
+/** A stock batch as edited on the medicine form. No id: a new batch. Blank batch number: kept or generated. */
+export type BatchEdit = {
+  id?: string;
+  batchNumber: string;
+  expiryDate: string;
+  quantity: number;
+  originalQuantity?: number;
+};
+
+/** Fields sent when updating a medicine; quantity changes in `batches` are logged with `stockReason`. */
+export type MedicineUpdateInput = Partial<MedicineInput> & { batches?: BatchEdit[]; stockReason?: string };
 
 export type StockBatch = {
   id: string;
   medicineId: string;
   batchNumber: string;
   quantity: number;
-  expiryDate: string; // YYYY-MM-DD
+  expiryDate: string; // YYYY-MM-DD, or "" when the item does not expire
   costPrice: number;
   receivedDate: string;
   supplierId: string;
@@ -43,7 +74,14 @@ export type SaleItem = {
   medicineId: string;
   medicineName: string;
   batchId: string;
+  /** Unit the customer bought in, e.g. "Strip". */
+  unitName?: string;
+  /** Base units in one unitName. */
+  unitSize?: number;
+  /** In unitName. */
   quantity: number;
+  baseQuantity?: number;
+  /** Price per unitName. */
   unitPrice: number;
   total: number;
 };
@@ -71,7 +109,14 @@ export type SaleReturn = {
   receiptNo: string;
   date: string;
   customerName: string;
-  items: { medicineId: string; medicineName: string; quantity: number; refundAmount: number }[];
+  items: {
+    medicineId: string;
+    medicineName: string;
+    unitName?: string;
+    unitSize?: number;
+    quantity: number;
+    refundAmount: number;
+  }[];
   totalRefund: number;
   reason: string;
   restocked: boolean;
@@ -80,6 +125,9 @@ export type SaleReturn = {
 export type PurchaseItem = {
   medicineId: string;
   medicineName: string;
+  /** Unit ordered in, e.g. "Box". Quantities and unitCost are per this unit. */
+  unitName?: string;
+  unitSize?: number;
   orderedQty: number;
   receivedQty: number;
   unitCost: number;

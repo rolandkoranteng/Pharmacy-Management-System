@@ -1,7 +1,17 @@
 import { z } from "zod";
 import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
-import { fromPesewas, recordAudit, requireRole, requireSession, ServiceError, toPesewas, type SessionUser } from "./context";
+import { addDays, computeCashDays, type CashDay } from "./cash-drawer";
+import {
+  fromPesewas,
+  parseReturnedBaseQuantities,
+  recordAudit,
+  requireRole,
+  requireSession,
+  ServiceError,
+  toPesewas,
+  type SessionUser,
+} from "./context";
 
 const CreateEntrySchema = z.object({
   type: z.enum(["income", "expense"]).optional().default("expense"),
@@ -46,10 +56,68 @@ const SettleEntryOptionsSchema = z.object({
 export type SettleEntryOptions = z.infer<typeof SettleEntryOptionsSchema>;
 
 const OPENING_BALANCE_CATEGORY = "Opening Balance";
-const ACCOUNT_TRANSFER_CATEGORY = "Account Transfer";
+/** The account whose drawer can start each day at zero. */
+const CASH_METHOD = "Cash";
 
-function isNonOperatingCategory(category: string): boolean {
-  return category === OPENING_BALANCE_CATEGORY || category === ACCOUNT_TRANSFER_CATEGORY;
+const CloseCashDaySchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Choose the day to close."),
+  /** Cash actually counted (cedis); leave out to accept the expected amount. */
+  counted: z.number().nonnegative("Counted cash cannot be negative.").nullable().optional(),
+  /** Cash left in the drawer for the next day (cedis). */
+  floatLeft: z.number().nonnegative("The float cannot be negative.").default(0),
+  note: z.string().trim().max(300).optional().default(""),
+});
+
+const CashDrawerSettingsSchema = z.object({
+  enabled: z.boolean(),
+  defaultFloat: z.number().nonnegative("The float cannot be negative.").default(0),
+});
+
+function cashDayOut(d: CashDay) {
+  return {
+    date: d.date,
+    start: fromPesewas(d.start),
+    cashIn: fromPesewas(d.cashIn),
+    cashOut: fromPesewas(d.cashOut),
+    expected: fromPesewas(d.expected),
+    expectedNow: fromPesewas(d.expectedNow),
+    afterClose: fromPesewas(d.afterClose),
+    closed: d.closed,
+    closedByHand: d.closedByHand,
+    counted: d.counted === null ? null : fromPesewas(d.counted),
+    floatLeft: fromPesewas(d.floatLeft),
+    takenOut: fromPesewas(d.takenOut),
+    shortage: fromPesewas(d.shortage),
+    note: d.note,
+    end: fromPesewas(d.end),
+  };
+}
+const ACCOUNT_TRANSFER_CATEGORY = "Account Transfer";
+const OWNER_DEPOSIT_CATEGORY = "Owner Deposit";
+const OWNER_WITHDRAWAL_CATEGORY = "Owner Withdrawal";
+const BALANCE_CORRECTION_CATEGORY = "Balance Correction";
+const BANK_CHARGES_CATEGORY = "Bank & MoMo Charges";
+const INTEREST_INCOME_CATEGORY = "Interest Income";
+
+/** Money moved, not earned or spent: changes account balances but never Profit & Loss or cash-flow totals. */
+export const NON_OPERATING_CATEGORIES = [
+  OPENING_BALANCE_CATEGORY,
+  ACCOUNT_TRANSFER_CATEGORY,
+  OWNER_DEPOSIT_CATEGORY,
+  OWNER_WITHDRAWAL_CATEGORY,
+  BALANCE_CORRECTION_CATEGORY,
+];
+
+const AdjustBalanceSchema = z.object({
+  paymentMethod: z.string().trim().min(1, "Choose the account."),
+  /** The real balance, e.g. from the bank statement or MoMo app (cedis). */
+  actualBalance: z.number({ message: "Enter the actual balance." }).finite(),
+  reason: z.enum(["owner-deposit", "owner-withdrawal", "charges", "interest", "correction"]),
+  note: z.string().trim().max(300).optional().default(""),
+});
+
+export function isNonOperatingCategory(category: string): boolean {
+  return NON_OPERATING_CATEGORIES.includes(category);
 }
 
 const SetOpeningBalancesSchema = z.object({
@@ -271,7 +339,7 @@ export class ExpenseService {
     const prisma = await getPrisma();
     const dateWhere = buildCreatedAtRange(q.dateFrom, q.dateTo);
 
-    const [allEntries, paymentOptions, settings, periodSales, periodReturns, periodPurchases] = await Promise.all([
+    const [allEntries, paymentOptions, settings, periodSales, periodReturns, periodPurchases, cashClosings] = await Promise.all([
       this.buildLedgerEntries(prisma),
       prisma.masterOption.findMany({
         where: { kind: "paymentMethod", active: true },
@@ -292,6 +360,7 @@ export class ExpenseService {
         where: dateWhere,
         select: { id: true, totalCost: true, paidAmount: true },
       }),
+      prisma.cashClosing.findMany(),
     ]);
 
     const cleanEntries = allEntries.map(({ createdAtMs: _ignored, ...rest }) => rest);
@@ -365,46 +434,126 @@ export class ExpenseService {
       ])
     ).sort();
 
-    const cumulativeEntries = q.dateTo
-      ? cleanEntries.filter((e) => e.date <= q.dateTo)
-      : cleanEntries;
+    // Account balances follow the date filter: the balance shown is the closing balance at the end of the
+    // period (everything up to dateTo, since a balance is cumulative); money in, money out and the
+    // transaction count cover only the selected period; startBalance is the balance before dateFrom.
+    // Search / type / category / status only filter the ledger list: a "balance" of one category means nothing.
+    const today = new Date().toISOString().slice(0, 10);
+    const paidNet = (rows: typeof cleanEntries) =>
+      rows
+        .filter((e) => e.status === "Paid")
+        .reduce((s, e) => s + (e.type === "income" ? e.amount : -e.amount), 0);
 
     const paymentBreakdown = basePaymentMethods.map((method) => {
-      const methodRows = cumulativeEntries.filter((e) => e.paymentMethod === method);
+      const methodRows = cleanEntries.filter((e) => e.paymentMethod === method);
+      const beforeRows = q.dateFrom ? methodRows.filter((e) => e.date < q.dateFrom) : [];
+      const periodRows = methodRows.filter((e) => isInDateRange(e.date, q.dateFrom, q.dateTo));
+      const startBalance = Number(paidNet(beforeRows).toFixed(2));
       const openingBalance = Number(
-        methodRows
+        periodRows
           .filter((e) => e.type === "income" && e.status === "Paid" && e.category === OPENING_BALANCE_CATEGORY)
           .reduce((s, e) => s + e.amount, 0)
           .toFixed(2)
       );
       const collectedInflow = Number(
-        methodRows
+        periodRows
           .filter((e) => e.type === "income" && e.status === "Paid" && e.category !== OPENING_BALANCE_CATEGORY)
           .reduce((s, e) => s + e.amount, 0)
           .toFixed(2)
       );
       const settledOutflow = Number(
-        methodRows
+        periodRows
           .filter((e) => e.type === "expense" && e.status === "Paid")
           .reduce((s, e) => s + e.amount, 0)
           .toFixed(2)
       );
       const outstandingAmount = Number(
-        methodRows
+        periodRows
           .filter((e) => e.status === "Outstanding")
           .reduce((s, e) => s + e.amount, 0)
           .toFixed(2)
       );
       return {
         method,
+        /** The balance today, whatever the date filter: what "Adjust Balance" compares with. */
+        currentBalance: Number(paidNet(methodRows.filter((e) => e.date <= today)).toFixed(2)),
+        /** Balance before the period starts (0 with no start date). */
+        startBalance,
+        /** Opening balances entered during the period. */
         openingBalance,
         collectedInflow,
         settledOutflow,
         outstandingAmount,
-        netSettled: Number((openingBalance + collectedInflow - settledOutflow).toFixed(2)),
-        transactionCount: methodRows.length,
+        /** Closing balance at the end of the period. */
+        netSettled: Number((startBalance + openingBalance + collectedInflow - settledOutflow).toFixed(2)),
+        transactionCount: periodRows.length,
       };
     });
+
+    // Daily cash drawer: Cash starts each day at the float (zero by default); leftover cash counts as taken out.
+    const drawerSince = settings?.cashDrawerResetSince ?? null;
+    const defaultFloatPesewas = settings?.cashDrawerFloat ?? 0;
+    let cashDrawer: {
+      enabled: boolean;
+      since: string | null;
+      defaultFloat: number;
+      today: ReturnType<typeof cashDayOut> | null;
+      recentDays: Array<ReturnType<typeof cashDayOut>>;
+    } = { enabled: false, since: null, defaultFloat: fromPesewas(defaultFloatPesewas), today: null, recentDays: [] };
+
+    if (drawerSince) {
+      const cashRows = cleanEntries.filter((e) => e.paymentMethod === CASH_METHOD);
+      const { days, carryIn } = computeCashDays({
+        movements: allEntries
+          .filter((e) => e.paymentMethod === CASH_METHOD)
+          .map((e) => ({ date: e.date, type: e.type, status: e.status, amountPesewas: toPesewas(e.amount), atMs: e.createdAtMs })),
+        closings: cashClosings.map((c) => ({ ...c, closedAtMs: c.updatedAt.getTime() })),
+        since: drawerSince,
+        until: today,
+        today,
+        defaultFloat: defaultFloatPesewas,
+      });
+      const dayMap = new Map(days.map((d) => [d.date, d]));
+      const runningUpTo = (lastDay: string) =>
+        cashRows
+          .filter((e) => e.status === "Paid" && e.date <= lastDay)
+          .reduce((s, e) => s + (e.type === "income" ? toPesewas(e.amount) : -toPesewas(e.amount)), 0);
+      // The running balance from before the reset was cleared at the close of the day before it began.
+      const switchDay = addDays(drawerSince, -1);
+      // Drawer balance at the end of a day (before the reset began: the old running balance).
+      const endOf = (day: string) => {
+        if (day === switchDay) return 0;
+        if (day < drawerSince) return runningUpTo(day);
+        const d = dayMap.get(day < today ? day : today);
+        return d ? d.end : 0;
+      };
+      const endDay = q.dateTo || today;
+      const periodDays = days.filter((d) => isInDateRange(d.date, q.dateFrom, q.dateTo));
+
+      const cashCard = paymentBreakdown.find((c) => c.method === CASH_METHOD);
+      if (cashCard) {
+        const startBalance = q.dateFrom ? fromPesewas(endOf(addDays(q.dateFrom, -1))) : 0;
+        Object.assign(cashCard, {
+          drawerMode: true,
+          startBalance,
+          takenOut: fromPesewas(
+            periodDays.reduce((s, d) => s + d.takenOut, 0) +
+              (isInDateRange(switchDay, q.dateFrom, q.dateTo) && endDay >= switchDay ? carryIn : 0)
+          ),
+          shortage: fromPesewas(periodDays.reduce((s, d) => s + d.shortage, 0)),
+          netSettled: fromPesewas(endOf(endDay)),
+          currentBalance: fromPesewas(endOf(today)),
+        });
+      }
+      cashDrawer = {
+        enabled: true,
+        since: drawerSince,
+        defaultFloat: fromPesewas(defaultFloatPesewas),
+        today: dayMap.get(today) ? cashDayOut(dayMap.get(today)!) : null,
+        recentDays: days.slice(-14).reverse().map(cashDayOut),
+      };
+    }
+
     const totalAccountBalance = Number(
       paymentBreakdown.reduce((s, ch) => s + ch.netSettled, 0).toFixed(2)
     );
@@ -413,7 +562,12 @@ export class ExpenseService {
     const grossSalesPesewas = periodSales.reduce((s, x) => s + x.subtotal, 0);
     const salesDiscountsPesewas = periodSales.reduce((s, x) => s + x.discount, 0);
     const taxCollectedPesewas = periodSales.reduce((s, x) => s + x.tax, 0);
-    const salesReturnsPesewas = periodReturns.reduce((s, r) => s + r.totalRefund, 0);
+    // Refunds are worth the tax-inclusive amount charged; revenue here is net of discount and excludes tax,
+    // so take the tax out of each refund before subtracting it.
+    const salesReturnsPesewas = periodReturns.reduce((s, r) => {
+      const ex = r.sale.total > 0 ? Math.round((r.totalRefund * (r.sale.subtotal - r.sale.discount)) / r.sale.total) : 0;
+      return s + ex;
+    }, 0);
 
     const rawCogsPesewas = periodSales.reduce(
       (s, sale) => s + sale.items.reduce((is, it) => is + it.quantity * it.unitCost, 0),
@@ -429,16 +583,11 @@ export class ExpenseService {
         curr.qty += si.quantity;
         medTotals.set(si.medicineId, curr);
       }
-      try {
-        const retItems = JSON.parse(ret.itemsJson) as Array<{ medicineId: string; quantity: number }>;
-        for (const ri of retItems) {
-          const info = medTotals.get(ri.medicineId);
-          if (info && info.qty > 0 && ri.quantity > 0) {
-            restockedCostPesewas += Math.round((info.cost / info.qty) * ri.quantity);
-          }
+      for (const ri of parseReturnedBaseQuantities(ret.itemsJson)) {
+        const info = medTotals.get(ri.medicineId);
+        if (info && info.qty > 0 && ri.baseQuantity > 0) {
+          restockedCostPesewas += Math.round((info.cost / info.qty) * ri.baseQuantity);
         }
-      } catch {
-        // Ignore malformed legacy JSON
       }
     }
     const netCogsPesewas = Math.max(0, rawCogsPesewas - restockedCostPesewas);
@@ -515,6 +664,7 @@ export class ExpenseService {
       paymentMethods: basePaymentMethods,
       filterPaymentMethods,
       paymentBreakdown,
+      cashDrawer,
       summary: {
         totalIncome,
         incomeCount: incomeEntries.length,
@@ -902,5 +1052,162 @@ export class ExpenseService {
     });
 
     return { ok: true as const, ...created };
+  }
+
+  /**
+   * Closes a day of the cash drawer by hand: records the cash counted (optional) and the float left for the
+   * next day. Closing a day again replaces the earlier closing.
+   */
+  static async closeCashDay(rawInput: unknown, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST", "CASHIER"]);
+    const input = CloseCashDaySchema.parse(rawInput);
+    const prisma = await getPrisma();
+    const settings = await prisma.pharmacySettings.findUnique({ where: { id: "default" } });
+    const since = settings?.cashDrawerResetSince;
+    if (!since) {
+      throw new ServiceError("CASH_DRAWER_OFF", 'Turn on "Cash starts at zero each day" before closing days.');
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    if (input.date > today) throw new ServiceError("VALIDATION_ERROR", "You cannot close a day in the future.");
+    if (input.date < since) {
+      throw new ServiceError("VALIDATION_ERROR", `The daily cash drawer started on ${since}; days before that cannot be closed.`);
+    }
+    const counted = input.counted === null || input.counted === undefined ? null : toPesewas(input.counted);
+    const floatLeft = toPesewas(input.floatLeft);
+
+    const row = await prisma.$transaction(async (tx) => {
+      const saved = await tx.cashClosing.upsert({
+        where: { date: input.date },
+        create: { date: input.date, counted, floatLeft, note: input.note, userId: actor.id },
+        update: { counted, floatLeft, note: input.note, userId: actor.id },
+      });
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "CLOSE_CASH_DAY",
+        entity: "CashClosing",
+        entityId: saved.id,
+        details:
+          `Closed cash drawer for ${input.date}: ` +
+          `${counted === null ? "not counted" : `counted ${fromPesewas(counted)}`}, float left ${fromPesewas(floatLeft)}` +
+          (input.note ? ` (${input.note})` : ""),
+      });
+      return saved;
+    });
+    return { date: row.date, counted: row.counted === null ? null : fromPesewas(row.counted), floatLeft: fromPesewas(row.floatLeft) };
+  }
+
+  /** Turns the daily cash drawer on (from today) or off, and sets the default float left at each close. */
+  static async updateCashDrawerSettings(rawInput: unknown, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const input = CashDrawerSettingsSchema.parse(rawInput);
+    const prisma = await getPrisma();
+    const current = await prisma.pharmacySettings.findUnique({ where: { id: "default" } });
+    const today = new Date().toISOString().slice(0, 10);
+    // Keep the original start day while it stays on, so past days are not reinterpreted.
+    const since = input.enabled ? current?.cashDrawerResetSince ?? today : null;
+
+    await prisma.$transaction(async (tx) => {
+      await tx.pharmacySettings.update({
+        where: { id: "default" },
+        data: { cashDrawerResetSince: since, cashDrawerFloat: toPesewas(input.defaultFloat) },
+      });
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "UPDATE_CASH_DRAWER_SETTINGS",
+        entity: "PharmacySettings",
+        entityId: "default",
+        details: input.enabled
+          ? `Cash starts at zero each day (since ${since}); default float ${input.defaultFloat}`
+          : "Cash keeps a running balance (daily reset off)",
+      });
+    });
+    return { enabled: input.enabled, since, defaultFloat: input.defaultFloat };
+  }
+
+  /**
+   * Brings an account in line with its real balance (bank statement, MoMo app, counted cash) by recording the
+   * difference with a reason. Owner deposits/withdrawals and corrections change the balance only; bank charges
+   * and interest are an expense / income in Profit & Loss. The difference is worked out here, never sent.
+   */
+  static async adjustBalance(rawInput: unknown, userOverride?: SessionUser) {
+    const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
+    const input = AdjustBalanceSchema.parse(rawInput);
+    const overview = await this.getAccountingOverview({}, actor);
+    const card = overview.paymentBreakdown.find((c) => c.method === input.paymentMethod);
+    if (!card) throw new ServiceError("NOT_FOUND", `Account "${input.paymentMethod}" not found.`);
+
+    const diffPesewas = toPesewas(input.actualBalance) - toPesewas(card.currentBalance);
+    if (diffPesewas === 0) {
+      throw new ServiceError("NO_DIFFERENCE", `${input.paymentMethod} already shows ${card.currentBalance}. Nothing to adjust.`);
+    }
+    const up = diffPesewas > 0;
+    // Each reason fits one direction; a correction fits either.
+    const direction: Record<typeof input.reason, { up: boolean; name: string } | null> = {
+      "owner-deposit": { up: true, name: "an owner deposit" },
+      interest: { up: true, name: "interest" },
+      "owner-withdrawal": { up: false, name: "an owner withdrawal" },
+      charges: { up: false, name: "bank or MoMo charges" },
+      correction: null,
+    };
+    const rule = direction[input.reason];
+    if (rule && rule.up !== up) {
+      throw new ServiceError(
+        "REASON_MISMATCH",
+        `The actual balance is ${up ? "higher" : "lower"} than the system balance, so the difference cannot be ${rule.name}.`
+      );
+    }
+    const amount = Math.abs(diffPesewas);
+    const category = {
+      "owner-deposit": OWNER_DEPOSIT_CATEGORY,
+      "owner-withdrawal": OWNER_WITHDRAWAL_CATEGORY,
+      charges: BANK_CHARGES_CATEGORY,
+      interest: INTEREST_INCOME_CATEGORY,
+      correction: BALANCE_CORRECTION_CATEGORY,
+    }[input.reason];
+    const label =
+      input.reason === "correction"
+        ? `Balance correction (needs review): ${input.paymentMethod} set to ${input.actualBalance}`
+        : `${category}: ${input.paymentMethod} set to ${input.actualBalance}`;
+    const description = input.note ? `${label} — ${input.note}` : label;
+    const prisma = await getPrisma();
+
+    const id = await prisma.$transaction(async (tx) => {
+      const row = up
+        ? await tx.payment.create({
+            data: { amount, paymentMethod: input.paymentMethod, reference: `[${category}] ${description}`, status: "Paid" },
+          })
+        : await tx.expense.create({
+            data: {
+              title: input.reason === "correction" ? "Balance correction (needs review)" : category,
+              category,
+              amount,
+              description: `${input.paymentMethod} set to ${input.actualBalance}${input.note ? ` — ${input.note}` : ""}`,
+              paymentMethod: input.paymentMethod,
+              status: "Paid",
+            },
+          });
+      await recordAudit(tx, {
+        userId: actor.id,
+        actorName: actor.fullName,
+        action: "ADJUST_BALANCE",
+        entity: "Accounting",
+        entityId: row.id,
+        details:
+          `${input.paymentMethod}: ${card.currentBalance} -> ${input.actualBalance} ` +
+          `(${up ? "+" : "-"}${fromPesewas(amount)}, ${category})${input.note ? ` ${input.note}` : ""}`,
+      });
+      return row.id;
+    });
+
+    return {
+      id,
+      paymentMethod: input.paymentMethod,
+      previousBalance: card.currentBalance,
+      newBalance: input.actualBalance,
+      difference: fromPesewas(diffPesewas),
+      category,
+    };
   }
 }

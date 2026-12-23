@@ -1,15 +1,28 @@
 import { z } from "zod";
 import { getPrisma } from "../database/prisma";
 import { AuthenticationService } from "./auth.service";
-import { buildCreatedAtRange, fromPesewas, recordAudit, requireRole, requireSession, ServiceError, type SessionUser } from "./context";
+import { buildCreatedAtRange, daysUntilExpiry, expiryToIso, fromPesewas, hasExpiry, recordAudit, requireRole, requireSession, ServiceError, type SessionUser } from "./context";
 import { MedicineService } from "./medicines.service";
+import { createStockBatch } from "./stock-batches";
 
-const AdjustStockSchema = z.object({
-  medicineId: z.string().min(1),
-  batchId: z.string().min(1),
-  delta: z.number().int().refine((n) => n !== 0, "Adjustment quantity must be non-zero"),
-  reason: z.string().trim().min(2, "Adjustment reason is required"),
-});
+const AdjustStockSchema = z
+  .object({
+    medicineId: z.string().min(1),
+    /** The batch to adjust. Leave out and give `newBatch` to add stock as a new batch. */
+    batchId: z.string().optional(),
+    newBatch: z
+      .object({
+        /** Blank: a batch number is generated. */
+        batchNumber: z.string().trim().optional().default(""),
+        /** Required unless the medicine is marked noExpiry. */
+        expiryDate: z.string().trim().optional().default(""),
+      })
+      .optional(),
+    delta: z.number().int().refine((n) => n !== 0, "Adjustment quantity must be non-zero"),
+    reason: z.string().trim().min(2, "Adjustment reason is required"),
+  })
+  .refine((v) => !!v.batchId || !!v.newBatch, { message: "Choose a batch, or add the stock as a new batch." })
+  .refine((v) => !v.newBatch || v.delta > 0, { message: "A new batch can only be added with an increase (+)." });
 
 const StockOverviewQuerySchema = z.object({
   search: z.string().optional().default(""),
@@ -45,7 +58,7 @@ const ExpiringQuerySchema = z.object({
 
 const MovementsQuerySchema = z.object({
   search: z.string().optional().default(""),
-  type: z.enum(["all", "sale", "purchase", "adjustment", "return"]).optional().default("all"),
+  type: z.enum(["all", "sale", "dispense", "purchase", "adjustment", "return"]).optional().default("all"),
   dateFrom: z.string().optional().default(""),
   dateTo: z.string().optional().default(""),
   page: z.number().int().min(1).optional().default(1),
@@ -129,9 +142,10 @@ export class InventoryService {
         costPesewas += qty * b.costPrice;
         if (b.expiryDate > now) {
           sellableStock += qty;
-          retailPesewas += qty * b.sellingPrice;
-          if (!nextExpiryDate) {
-            nextExpiryDate = b.expiryDate.toISOString().slice(0, 10);
+          // Retail value = what the sellable stock would sell for today (current price, as on the Medicines page).
+          retailPesewas += qty * m.sellingPrice;
+          if (!nextExpiryDate && hasExpiry(b.expiryDate)) {
+            nextExpiryDate = expiryToIso(b.expiryDate);
           }
         }
       }
@@ -244,7 +258,7 @@ export class InventoryService {
     const tabCounts = await this.computeTabCounts(prisma, now, expiryAlertDays);
 
     const mapped = rows.map((b) => {
-      const daysUntilExpiry = Math.ceil((b.expiryDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+      const daysLeft = daysUntilExpiry(b.expiryDate, now);
       const status: "depleted" | "expired" | "expiring" | "healthy" =
         b.quantity <= 0
           ? "depleted"
@@ -263,9 +277,9 @@ export class InventoryService {
         category: b.medicine.category.name,
         batchNumber: b.batchNumber,
         quantity: b.quantity,
-        expiryDate: b.expiryDate.toISOString().slice(0, 10),
+        expiryDate: expiryToIso(b.expiryDate),
         receivedDate: b.receivedDate.toISOString().slice(0, 10),
-        daysUntilExpiry,
+        daysUntilExpiry: daysLeft,
         costPrice: fromPesewas(b.costPrice),
         sellingPrice: fromPesewas(b.sellingPrice),
         totalCostValue: fromPesewas(Math.max(0, b.quantity) * b.costPrice),
@@ -337,7 +351,7 @@ export class InventoryService {
       medicineName: b.medicine.name,
       batchNumber: b.batchNumber,
       quantity: b.quantity,
-      expiryDate: b.expiryDate.toISOString().slice(0, 10),
+      expiryDate: expiryToIso(b.expiryDate),
       costPrice: fromPesewas(b.costPrice),
       sellingPrice: fromPesewas(b.sellingPrice),
       receivedDate: b.receivedDate.toISOString().slice(0, 10),
@@ -388,7 +402,7 @@ export class InventoryService {
       medicineName: b.medicine.name,
       batchNumber: b.batchNumber,
       quantity: b.quantity,
-      expiryDate: b.expiryDate.toISOString().slice(0, 10),
+      expiryDate: expiryToIso(b.expiryDate),
       status: b.expiryDate <= now ? ("expired" as const) : ("expiring" as const),
     }));
   }
@@ -510,7 +524,7 @@ export class InventoryService {
         unit: b.medicine.unit,
         batchNumber: b.batchNumber,
         quantity: b.quantity,
-        expiryDate: b.expiryDate.toISOString().slice(0, 10),
+        expiryDate: expiryToIso(b.expiryDate),
         daysRemaining,
         status,
         costValueAtRisk: fromPesewas(b.quantity * b.costPrice),
@@ -580,7 +594,7 @@ export class InventoryService {
       sku: m.medicine.sku,
       unit: m.medicine.unit,
       batchNumber: m.batch?.batchNumber ?? "—",
-      type: m.movementType.toLowerCase() as "sale" | "purchase" | "adjustment" | "return",
+      type: m.movementType.toLowerCase() as "sale" | "dispense" | "purchase" | "adjustment" | "return",
       quantityChange: m.quantity,
       previousQuantity: m.previousQuantity,
       newQuantity: m.newQuantity,
@@ -662,17 +676,17 @@ export class InventoryService {
     const tabCounts = await this.computeTabCounts(prisma, now, settings?.expiryAlertDays ?? 45);
 
     const medicines = medicinesRows
-      .filter((m) => m.batches.length > 0)
       .map((m) => ({
         id: m.id,
         name: m.name,
         sku: m.sku,
         unit: m.unit,
+        noExpiry: m.noExpiry,
         batches: m.batches.map((b) => ({
           id: b.id,
           batchNumber: b.batchNumber,
           quantity: b.quantity,
-          expiryDate: b.expiryDate.toISOString().slice(0, 10),
+          expiryDate: expiryToIso(b.expiryDate),
         })),
       }));
 
@@ -734,6 +748,36 @@ export class InventoryService {
     const actor = requireRole(userOverride ?? AuthenticationService.getSession(), ["ADMIN", "PHARMACIST"]);
     const input = AdjustStockSchema.parse(rawInput);
     const prisma = await getPrisma();
+
+    if (!input.batchId && input.newBatch) {
+      const newBatch = input.newBatch;
+      return prisma.$transaction(async (tx) => {
+        const med = await tx.medicine.findUnique({ where: { id: input.medicineId } });
+        if (!med) throw new ServiceError("NOT_FOUND", "Medicine not found.");
+        const batch = await createStockBatch(tx, {
+          medicineId: med.id,
+          batchNumber: newBatch.batchNumber,
+          expiryDate: newBatch.expiryDate,
+          noExpiry: med.noExpiry,
+          quantity: input.delta,
+          costPrice: med.costPrice,
+          sellingPrice: med.sellingPrice,
+          movementType: "ADJUSTMENT",
+          reference: `ADJ-${Date.now().toString().slice(-5)}`,
+          reason: input.reason,
+          userId: actor.id,
+        });
+        await recordAudit(tx, {
+          userId: actor.id,
+          actorName: actor.fullName,
+          action: "STOCK_ADJUSTMENT",
+          entity: "MedicineBatch",
+          entityId: batch.id,
+          details: `${med.name} (${batch.batchNumber}): new batch 0 -> ${batch.quantity} (${input.reason})`,
+        });
+        return batch;
+      });
+    }
 
     return prisma.$transaction(async (tx) => {
       const batch = await tx.medicineBatch.findUnique({

@@ -180,6 +180,8 @@ export async function initializeDatabase(): Promise<{ dbPath: string; appliedMig
       data: {
         id: "default",
         backupDirectory: resolveDefaultBackupDir(),
+        // New installs: Cash starts each day at zero from day one.
+        cashDrawerResetSince: new Date().toISOString().slice(0, 10),
       },
     });
   }

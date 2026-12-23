@@ -33,13 +33,19 @@ import {
 type ReturnItem = {
   medicineId: string;
   medicineName: string;
+  unitName?: string;
+  unitSize?: number;
   quantity: number;
   refundAmount: number;
 };
 
+/** One sold line (medicine + unit sold in); quantities and prices are in that unit. */
 type EligibleItem = {
+  lineKey?: string;
   medicineId: string;
   medicineName: string;
+  unitName?: string;
+  unitSize?: number;
   soldQty: number;
   alreadyReturnedQty: number;
   returnableQty: number;
@@ -86,6 +92,10 @@ type ReturnsPayload = {
   };
   currency: string;
 };
+
+function itemKey(it: EligibleItem): string {
+  return it.lineKey ?? it.medicineId;
+}
 
 function ReturnsContent() {
   const searchParams = useSearchParams();
@@ -176,7 +186,7 @@ function ReturnsContent() {
     }
     const next: Record<string, number> = {};
     for (const it of selectedSale.items) {
-      next[it.medicineId] = it.returnableQty;
+      next[itemKey(it)] = it.returnableQty;
     }
     setReturnQtyMap(next);
   }, [selectedSale]);
@@ -185,10 +195,12 @@ function ReturnsContent() {
     if (!selectedSale) return [];
     const rawItems = selectedSale.items
       .map((it) => {
-        const qty = Math.min(it.returnableQty, Math.max(0, returnQtyMap[it.medicineId] ?? 0));
+        const qty = Math.min(it.returnableQty, Math.max(0, returnQtyMap[itemKey(it)] ?? 0));
         return {
           medicineId: it.medicineId,
           medicineName: it.medicineName,
+          unitName: it.unitName,
+          unitSize: it.unitSize,
           quantity: qty,
           refundAmount: Number((qty * (it.refundUnitValue ?? it.unitPrice)).toFixed(2)),
         };
@@ -368,13 +380,18 @@ function ReturnsContent() {
                 </Link>
               </div>
               {selectedSale.items.map((it) => {
-                const qty = returnQtyMap[it.medicineId] ?? 0;
+                const key = itemKey(it);
+                const qty = returnQtyMap[key] ?? 0;
                 return (
-                  <div key={it.medicineId} className="flex items-center justify-between gap-2 pt-2 border-t border-black/5 dark:border-white/5">
+                  <div key={key} className="flex items-center justify-between gap-2 pt-2 border-t border-black/5 dark:border-white/5">
                     <div className="min-w-0">
-                      <p className="font-medium text-gray-800 dark:text-slate-200 truncate">{it.medicineName}</p>
+                      <p className="font-medium text-gray-800 dark:text-slate-200 truncate">
+                        {it.medicineName}
+                        {it.unitName ? <span className="text-gray-400 font-normal"> · {it.unitName}</span> : null}
+                      </p>
                       <p className="text-[11px] text-gray-400">
-                        Max {it.returnableQty} · {formatMoney(it.unitPrice, cur)} ea
+                        Max {it.returnableQty}
+                        {it.unitName ? ` ${it.unitName}` : ""} · {formatMoney(it.unitPrice, cur)} ea
                       </p>
                     </div>
                     <NumberInput
@@ -383,7 +400,7 @@ function ReturnsContent() {
                       integer
                       value={qty}
                       onValueChange={(nextQty) =>
-                        setReturnQtyMap((prev) => ({ ...prev, [it.medicineId]: nextQty }))
+                        setReturnQtyMap((prev) => ({ ...prev, [key]: nextQty }))
                       }
                       className="w-16 h-8 px-2 text-xs text-center rounded-lg border border-black/10 dark:border-white/10 bg-white dark:bg-[#0f1117] text-gray-900 dark:text-slate-100"
                     />
@@ -490,7 +507,9 @@ function ReturnsContent() {
                       <td className="p-3.5 text-gray-800 dark:text-slate-200 font-medium">{ret.customerName}</td>
                       <td className="p-3.5 text-xs text-gray-500 dark:text-slate-400">
                         <p className="font-medium text-gray-700 dark:text-slate-300">
-                          {ret.items.map((it) => `${it.medicineName} × ${it.quantity}`).join(", ")}
+                          {ret.items
+                            .map((it) => `${it.medicineName} × ${it.quantity}${it.unitName ? ` ${it.unitName}` : ""}`)
+                            .join(", ")}
                         </p>
                         <p className="text-[11px] text-gray-400">{ret.reason}</p>
                       </td>

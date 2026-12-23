@@ -8,11 +8,13 @@ import {
   PageHeader,
   StatusBadge,
   formatDateShort,
+  formatExpiry,
   formatMoney,
   panelClass,
   primaryBtnClass,
   secondaryBtnClass,
 } from "@/components/pharma/ui-kit";
+import { formatStock } from "@/lib/sell-units";
 
 export default function MedicineDetailsPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
@@ -78,13 +80,25 @@ export default function MedicineDetailsPage({ params }: { params: Promise<{ id: 
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 mb-6">
         <div className={`${panelClass} p-4`}>
           <p className="text-xs text-gray-400">Available Stock</p>
-          <p className="text-xl font-bold text-gray-900 dark:text-slate-100 mt-1">{totalStock} {med.unit}</p>
+          <p className="text-xl font-bold text-gray-900 dark:text-slate-100 mt-1">{formatStock(totalStock, med)}</p>
+          {(med.sellUnits?.length ?? 0) > 0 && (
+            <p className="text-[11px] text-gray-400 mt-0.5">
+              {totalStock} {med.unit} in total
+            </p>
+          )}
         </div>
         <div className={`${panelClass} p-4`}>
-          <p className="text-xs text-gray-400">Cost / Selling Price</p>
+          <p className="text-xs text-gray-400">Cost / Selling Price per {med.unit}</p>
           <p className="text-xl font-bold text-gray-900 dark:text-slate-100 mt-1">
             {formatMoney(med.costPrice, cur)} / {formatMoney(med.sellingPrice, cur)}
           </p>
+          {[...(med.sellUnits ?? [])]
+            .sort((a, b) => a.baseQuantity - b.baseQuantity)
+            .map((u) => (
+              <p key={u.id} className="text-[11px] text-gray-500 dark:text-slate-400 mt-0.5">
+                {u.name} ({u.baseQuantity} {med.unit}): {formatMoney(u.sellingPrice, cur)}
+              </p>
+            ))}
         </div>
         <div className={`${panelClass} p-4`}>
           <p className="text-xs text-gray-400">Category & Form</p>
@@ -100,6 +114,11 @@ export default function MedicineDetailsPage({ params }: { params: Promise<{ id: 
               tone={med.requiresPrescription ? "info" : "success"}
             />
           </div>
+          {med.noExpiry && (
+            <div className="mt-1.5">
+              <StatusBadge label="No expiry (does not expire)" tone="neutral" />
+            </div>
+          )}
         </div>
       </div>
 
@@ -118,10 +137,12 @@ export default function MedicineDetailsPage({ params }: { params: Promise<{ id: 
                 <div key={b.id} className="p-4 flex items-center justify-between">
                   <div>
                     <p className="font-mono text-xs font-bold text-gray-900 dark:text-slate-100">{b.batchNumber}</p>
-                    <p className="text-xs text-gray-400">Exp {formatDateShort(b.expiryDate)} · Qty {b.quantity}</p>
+                    <p className="text-xs text-gray-400">
+                      {b.expiryDate ? `Exp ${formatExpiry(b.expiryDate)}` : "No expiry"} · Qty {formatStock(b.quantity, med)}
+                    </p>
                   </div>
                   <StatusBadge
-                    label={expStatus === "expired" ? "Expired" : expStatus === "expiring" ? "Expiring soon" : "Healthy"}
+                    label={!b.expiryDate ? "No expiry" : expStatus === "expired" ? "Expired" : expStatus === "expiring" ? "Expiring soon" : "Healthy"}
                     tone={expStatus === "expired" ? "danger" : expStatus === "expiring" ? "warning" : "success"}
                   />
                 </div>

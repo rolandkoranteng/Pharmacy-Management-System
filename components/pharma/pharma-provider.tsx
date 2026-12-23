@@ -3,6 +3,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { emptyPharmaData } from "@/lib/pharma-data";
 import type {
+  MedicineInput,
+  MedicineUpdateInput,
   AccountingEntry,
   Customer,
   MasterDataItem,
@@ -82,7 +84,9 @@ function mapDashboardNotifications(dashData: any) {
   ];
 }
 
+/** An empty expiry date means the item does not expire, so it is always healthy. */
 export function getExpiryStatus(expiryDate: string, thresholdDays = 45): ExpiryStatus {
+  if (!expiryDate) return "healthy";
   const now = new Date();
   const exp = new Date(expiryDate + "T00:00:00Z");
   const diffDays = Math.ceil((exp.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
@@ -130,10 +134,10 @@ type PharmaContextValue = {
     restock: boolean;
   }) => Promise<SaleReturn | null>;
   addMedicine: (
-    med: Omit<Medicine, "id">,
-    initialBatch?: { batchNumber: string; quantity: number; expiryDate: string; supplierId: string }
+    med: MedicineInput,
+    initialBatch?: { batchNumber?: string; quantity: number; expiryDate: string; supplierId: string }
   ) => Promise<Medicine>;
-  updateMedicine: (id: string, patch: Partial<Medicine>) => Promise<void>;
+  updateMedicine: (id: string, patch: MedicineUpdateInput) => Promise<void>;
   adjustStock: (payload: {
     medicineId: string;
     batchId: string;
@@ -572,7 +576,8 @@ export function PharmaProvider({ children }: { children: React.ReactNode }) {
     const getMedicineBatches = (medicineId: string) =>
       db.batches
         .filter((b) => b.medicineId === medicineId)
-        .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
+        // Earliest expiry first; batches that do not expire ("") last.
+        .sort((a, b) => (a.expiryDate || "9999-12-31").localeCompare(b.expiryDate || "9999-12-31"));
 
     const getMedicineStock = (medicineId: string) =>
       db.batches

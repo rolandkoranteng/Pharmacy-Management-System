@@ -75,19 +75,21 @@ model Medicine {
   description          String   @default("")
   imageUrl             String   @default("")
   dosageForm           String
-  unit                 String   @default("Strip (10s)")
+  unit                 String   @default("Strip (10s)") // Base unit: stock, cost/selling price and reorder level are per this unit
   strength             String   @default("")
   barcode              String?  @unique
   costPrice            Int      // Stored in integer pesewas
   sellingPrice         Int      // Stored in integer pesewas
   reorderLevel         Int      @default(20)
   requiresPrescription Boolean  @default(false)
+  noExpiry             Boolean  @default(false) // Product does not expire (e.g. supplies): its batches carry no expiry date
   manufacturer         String   @default("")
   isActive             Boolean  @default(true)
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
 
   category          Category           @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  sellUnits         MedicineSellUnit[]
   batches           MedicineBatch[]
   saleItems         SaleItem[]
   purchaseItems     PurchaseItem[]
@@ -96,6 +98,21 @@ model Medicine {
 
   @@index([categoryId])
   @@index([name])
+}
+
+/// A larger pack a medicine can also be sold or bought in, e.g. "Strip" = 10 base units (tablets).
+model MedicineSellUnit {
+  id           String   @id @default(cuid())
+  medicineId   String
+  name         String
+  baseQuantity Int      // how many base units one of these contains (> 1)
+  sellingPrice Int      // pesewas, price of one whole pack
+  createdAt    DateTime @default(now())
+
+  medicine Medicine @relation(fields: [medicineId], references: [id], onDelete: Cascade)
+
+  @@unique([medicineId, name])
+  @@index([medicineId])
 }
 
 model MedicineBatch {
@@ -185,10 +202,12 @@ model SaleItem {
   saleId     String
   medicineId String
   batchId    String
-  quantity   Int
-  unitPrice  Int    // pesewas
-  unitCost   Int    // pesewas
-  subtotal   Int    // pesewas
+  quantity   Int    // base units taken from this batch
+  unitName   String @default("") // unit the customer bought in, e.g. "Strip" or "Tablet"
+  unitSize   Int    @default(1)  // base units in one unitName
+  unitPrice  Int    // pesewas per unitName
+  unitCost   Int    // pesewas per base unit
+  subtotal   Int    // pesewas charged for this row
 
   sale     Sale          @relation(fields: [saleId], references: [id], onDelete: Cascade)
   medicine Medicine      @relation(fields: [medicineId], references: [id], onDelete: Restrict)
@@ -252,9 +271,11 @@ model PurchaseItem {
   medicineId  String
   batchNumber String    @default("")
   expiryDate  DateTime?
-  quantity    Int
-  receivedQty Int       @default(0)
-  costPrice   Int       // pesewas
+  quantity    Int       // in unitName
+  receivedQty Int       @default(0) // in unitName
+  unitName    String    @default("") // unit ordered in, e.g. "Box"
+  unitSize    Int       @default(1)  // base units in one unitName
+  costPrice   Int       // pesewas per unitName
 
   purchase Purchase @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
   medicine Medicine @relation(fields: [medicineId], references: [id], onDelete: Restrict)
@@ -368,6 +389,10 @@ model PharmacySettings {
   notifyLowStock            Boolean  @default(true)
   notifyExpiry              Boolean  @default(true)
   sessionTimeoutMinutes     Int      @default(30)
+  /// Cash drawer starts each day at zero (or the float): the day (YYYY-MM-DD) this began; null = Cash keeps a running balance.
+  cashDrawerResetSince      String?
+  /// Default cash left in the drawer at each close, in pesewas.
+  cashDrawerFloat           Int      @default(0)
   createdAt                 DateTime @default(now())
   updatedAt                 DateTime @updatedAt
 }
@@ -394,4 +419,17 @@ model NotificationState {
 
   @@unique([userId, notificationKey])
   @@index([userId])
+}
+
+/// A day the cash drawer was closed by hand: the cash counted and the float left. Days without a row close
+/// automatically: all cash above the default float counts as taken out.
+model CashClosing {
+  id        String   @id @default(cuid())
+  date      String   @unique // YYYY-MM-DD
+  counted   Int?     // pesewas actually counted; null = not counted (assumed as expected)
+  floatLeft Int      // pesewas left in the drawer for the next day
+  note      String   @default("")
+  userId    String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }

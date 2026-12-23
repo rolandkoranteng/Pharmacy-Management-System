@@ -38,7 +38,13 @@ export async function POST(req: Request) {
         ? await ExpenseService.setOpeningBalances(body, user)
         : body?.action === "transfer"
           ? await ExpenseService.transferFunds(body, user)
-          : await ExpenseService.create(body, user);
+          : body?.action === "close-cash-day"
+            ? await ExpenseService.closeCashDay(body, user)
+            : body?.action === "cash-drawer-settings"
+              ? await ExpenseService.updateCashDrawerSettings(body, user)
+              : body?.action === "adjust-balance"
+                ? await ExpenseService.adjustBalance(body, user)
+                : await ExpenseService.create(body, user);
     return NextResponse.json({ ok: true, data });
   } catch (err) {
     return handleAuthError(err);

@@ -19,6 +19,7 @@ import {
   StatCard,
   StatusBadge,
   formatDateShort,
+  formatExpiry,
   formatMoney,
   panelClass,
   primaryBtnClass,
@@ -37,7 +38,8 @@ type BatchRow = {
   quantity: number;
   expiryDate: string;
   receivedDate: string;
-  daysUntilExpiry: number;
+  /** null when the item does not expire. */
+  daysUntilExpiry: number | null;
   costPrice: number;
   sellingPrice: number;
   totalCostValue: number;
@@ -268,12 +270,14 @@ export default function InventoryBatchesPage() {
                     <td className="p-3.5 text-xs text-gray-500">{formatDateShort(b.receivedDate)}</td>
                     <td className="p-3.5">
                       <p className="text-xs font-medium text-gray-700 dark:text-slate-300">
-                        {formatDateShort(b.expiryDate)}
+                        {formatExpiry(b.expiryDate)}
                       </p>
                       <p className="text-[11px] text-gray-400">
-                        {b.daysUntilExpiry <= 0
-                          ? `Expired ${Math.abs(b.daysUntilExpiry)}d ago`
-                          : `${b.daysUntilExpiry}d left`}
+                        {b.daysUntilExpiry === null
+                          ? "Does not expire"
+                          : b.daysUntilExpiry <= 0
+                            ? `Expired ${Math.abs(b.daysUntilExpiry)}d ago`
+                            : `${b.daysUntilExpiry}d left`}
                       </p>
                     </td>
                     <td className="p-3.5 font-semibold text-gray-900 dark:text-slate-100 tabular-nums">

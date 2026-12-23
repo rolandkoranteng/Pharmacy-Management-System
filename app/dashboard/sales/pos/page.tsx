@@ -29,8 +29,15 @@ import {
   secondaryBtnClass,
   selectClass,
 } from "@/components/pharma/ui-kit";
+import { formatStock, sellOptions, type SellOption } from "@/lib/sell-units";
+import type { SellUnit } from "@/lib/pharma-types";
 
-type CartLine = { medicineId: string; quantity: number };
+/** sellUnitId null = the medicine's base unit (e.g. Tablet); otherwise one of its packs (e.g. Strip). */
+type CartLine = { medicineId: string; sellUnitId: string | null; quantity: number };
+
+function lineKey(line: { medicineId: string; sellUnitId: string | null }) {
+  return `${line.medicineId}|${line.sellUnitId ?? "base"}`;
+}
 
 type PosMedicine = {
   id: string;
@@ -44,6 +51,7 @@ type PosMedicine = {
   reorderLevel: number;
   requiresPrescription: boolean;
   imageUrl?: string;
+  sellUnits?: SellUnit[];
   totalStock: number;
   sellableStock: number;
   expiredStock: number;
@@ -157,42 +165,89 @@ export default function PosPage() {
     });
   }, [medicines, query, categoryFilter]);
 
-  const getSellableStock = useCallback(
-    (medicineId: string) => medicines.find((m) => m.id === medicineId)?.sellableStock ?? 0,
-    [medicines]
+  const findMed = useCallback((medicineId: string) => medicines.find((m) => m.id === medicineId), [medicines]);
+
+  const optionFor = useCallback(
+    (line: { medicineId: string; sellUnitId: string | null }): SellOption | undefined => {
+      const med = findMed(line.medicineId);
+      return med ? sellOptions(med).find((o) => o.id === line.sellUnitId) : undefined;
+    },
+    [findMed]
   );
 
-  const addToCart = (medicineId: string) => {
-    const med = medicines.find((m) => m.id === medicineId);
-    const available = med?.sellableStock ?? 0;
-    if (available <= 0) {
-      if (med && med.expiredStock > 0) {
-        setErrorMsg(`Cannot sell ${med.name}: remaining ${med.expiredStock} unit(s) are expired.`);
+  /** Most of this line's unit that can still be added, given the other cart lines of the same medicine. */
+  const maxQtyFor = useCallback(
+    (lines: CartLine[], target: { medicineId: string; sellUnitId: string | null }) => {
+      const med = findMed(target.medicineId);
+      const option = optionFor(target);
+      if (!med || !option) return 0;
+      const targetKey = lineKey(target);
+      const usedElsewhere = lines
+        .filter((l) => l.medicineId === target.medicineId && lineKey(l) !== targetKey)
+        .reduce((sum, l) => sum + l.quantity * (optionFor(l)?.baseQuantity ?? 1), 0);
+      return Math.max(0, Math.floor((med.sellableStock - usedElsewhere) / option.baseQuantity));
+    },
+    [findMed, optionFor]
+  );
+
+  const addToCart = (medicineId: string, sellUnitId: string | null = null) => {
+    const med = findMed(medicineId);
+    if (!med) return;
+    if (med.sellableStock <= 0) {
+      if (med.expiredStock > 0) {
+        setErrorMsg(`Cannot sell ${med.name}: remaining ${med.expiredStock} ${med.unit} are expired.`);
       }
       return;
     }
+    const target = { medicineId, sellUnitId };
+    const existing = cart.find((l) => lineKey(l) === lineKey(target));
+    const max = maxQtyFor(cart, target);
+    if ((existing?.quantity ?? 0) + 1 > max) {
+      const option = optionFor(target);
+      setErrorMsg(
+        `Not enough stock to add another ${option?.name ?? med.unit} of ${med.name}. Sellable: ${formatStock(med.sellableStock, med)}.`
+      );
+      return;
+    }
     setErrorMsg("");
-    setCart((prev) => {
-      const existing = prev.find((i) => i.medicineId === medicineId);
-      if (existing) {
-        return prev.map((i) =>
-          i.medicineId === medicineId ? { ...i, quantity: Math.min(available, i.quantity + 1) } : i
-        );
-      }
-      return [...prev, { medicineId, quantity: 1 }];
-    });
+    setCart((prev) =>
+      existing
+        ? prev.map((l) => (lineKey(l) === lineKey(target) ? { ...l, quantity: l.quantity + 1 } : l))
+        : [...prev, { ...target, quantity: 1 }]
+    );
   };
 
-  const updateQty = (medicineId: string, delta: number) => {
-    const available = getSellableStock(medicineId);
+  const updateQty = (key: string, delta: number) => {
     setCart((prev) =>
       prev
-        .map((i) =>
-          i.medicineId === medicineId
-            ? { ...i, quantity: Math.min(available, Math.max(0, i.quantity + delta)) }
-            : i
+        .map((l) =>
+          lineKey(l) === key
+            ? { ...l, quantity: Math.min(maxQtyFor(prev, l), Math.max(0, l.quantity + delta)) }
+            : l
         )
-        .filter((i) => i.quantity > 0)
+        .filter((l) => l.quantity > 0)
+    );
+  };
+
+  const changeUnit = (key: string, sellUnitId: string | null) => {
+    const line = cart.find((l) => lineKey(l) === key);
+    if (!line) return;
+    const med = findMed(line.medicineId);
+    const target = { medicineId: line.medicineId, sellUnitId };
+    const withoutLine = cart.filter((l) => lineKey(l) !== key);
+    const existing = withoutLine.find((l) => lineKey(l) === lineKey(target));
+    const max = maxQtyFor(withoutLine, target);
+    const wanted = (existing?.quantity ?? 0) + line.quantity;
+    const quantity = Math.min(max, wanted);
+    if (quantity < 1) {
+      setErrorMsg(`Not enough stock of ${med?.name ?? "this medicine"} to sell a ${optionFor(target)?.name ?? "pack"}.`);
+      return;
+    }
+    setErrorMsg(quantity < wanted ? `Quantity reduced to the ${quantity} available.` : "");
+    setCart(
+      existing
+        ? withoutLine.map((l) => (lineKey(l) === lineKey(target) ? { ...l, quantity } : l))
+        : cart.map((l) => (lineKey(l) === key ? { ...target, quantity } : l))
     );
   };
 
@@ -211,10 +266,9 @@ export default function PosPage() {
     }
   }
 
-  const subtotal = cart.reduce((sum, line) => {
-    const med = medicines.find((m) => m.id === line.medicineId);
-    return sum + (med?.sellingPrice ?? 0) * line.quantity;
-  }, 0);
+  const subtotal = Number(
+    cart.reduce((sum, line) => sum + (optionFor(line)?.sellingPrice ?? 0) * line.quantity, 0).toFixed(2)
+  );
   const tax = Number((Math.max(0, subtotal - discount) * (taxRate / 100)).toFixed(2));
   const total = Math.max(0, Number((subtotal - discount + tax).toFixed(2)));
   const paidNum = amountTendered === "" ? total : Math.max(0, Number(amountTendered) || 0);
@@ -232,7 +286,7 @@ export default function PosPage() {
         idempotencyKey: orderKey,
         customerId: customerId === "walk-in" ? null : customerId,
         customerName: customer ? customer.name : "Walk-in Customer",
-        items: cart,
+        items: cart.map((l) => ({ medicineId: l.medicineId, sellUnitId: l.sellUnitId, quantity: l.quantity })),
         discount,
         paymentMethod,
         amountPaid: paidNum,
@@ -372,17 +426,22 @@ export default function PosPage() {
                 const stock = med.sellableStock;
                 const out = stock <= 0;
                 const expiredOnly = out && med.expiredStock > 0;
+                const packs = sellOptions(med).slice(1);
                 return (
-                  <button
+                  <div
                     key={med.id}
+                    className={`rounded-xl border-[0.5px] transition-all ${
+                      out
+                        ? "opacity-55 border-black/5 dark:border-white/5 bg-gray-50 dark:bg-[#151b2b]"
+                        : "border-black/10 dark:border-white/10 bg-gray-50/50 dark:bg-[#151b2b]/60 hover:border-indigo-400 hover:bg-indigo-50/30 dark:hover:bg-indigo-500/10"
+                    }`}
+                  >
+                  <button
                     type="button"
                     disabled={out}
                     onClick={() => addToCart(med.id)}
-                    className={`text-left p-3.5 rounded-xl border-[0.5px] transition-all ${
-                      out
-                        ? "opacity-55 cursor-not-allowed border-black/5 dark:border-white/5 bg-gray-50 dark:bg-[#151b2b]"
-                        : "cursor-pointer border-black/10 dark:border-white/10 bg-gray-50/50 dark:bg-[#151b2b]/60 hover:border-indigo-400 hover:bg-indigo-50/30 dark:hover:bg-indigo-500/10"
-                    }`}
+                    title={`Add 1 ${med.unit}`}
+                    className={`w-full text-left p-3.5 ${out ? "cursor-not-allowed" : "cursor-pointer"}`}
                   >
                     <div className="flex items-start justify-between gap-2 mb-1.5">
                       <div className="flex items-start gap-2.5 min-w-0">
@@ -400,15 +459,16 @@ export default function PosPage() {
                         <div className="min-w-0">
                           <p className="text-sm font-semibold text-gray-900 dark:text-slate-100">{med.name}</p>
                           <p className="text-xs text-gray-500 dark:text-slate-400">
-                            {med.genericName} · {med.unit}
+                            {med.genericName}
                           </p>
                         </div>
                       </div>
-                      <span className="text-sm font-bold text-indigo-600 dark:text-indigo-400 shrink-0">
+                      <span className="text-sm font-bold text-indigo-600 dark:text-indigo-400 shrink-0 text-right">
                         {formatMoney(med.sellingPrice, cur)}
+                        <span className="block text-[10px] font-medium text-gray-400">per {med.unit}</span>
                       </span>
                     </div>
-                    <div className="flex items-center justify-between mt-2">
+                    <div className="flex items-center justify-between gap-2 mt-2">
                       <span className="text-[11px] font-mono text-gray-400">
                         {med.sku}
                         {med.nextExpiryDate ? ` · Exp ${med.nextExpiryDate}` : ""}
@@ -419,12 +479,29 @@ export default function PosPage() {
                             ? "Expired only"
                             : out
                               ? "Out of stock"
-                              : `${stock} sellable`
+                              : `${formatStock(stock, med)} sellable`
                         }
                         tone={out ? "danger" : stock <= med.reorderLevel ? "warning" : "success"}
                       />
                     </div>
                   </button>
+                  {packs.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 px-3.5 pb-3 -mt-1">
+                      {packs.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          disabled={stock < p.baseQuantity}
+                          onClick={() => addToCart(med.id, p.id)}
+                          title={`Add 1 ${p.name} (${p.baseQuantity} ${med.unit})`}
+                          className="px-2 py-1 rounded-lg text-[11px] font-semibold border-[0.5px] border-indigo-200 dark:border-indigo-500/30 bg-white dark:bg-[#0f1117] text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-500/10 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          + {p.name} · {formatMoney(p.sellingPrice, cur)}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  </div>
                 );
               })}
             </div>
@@ -465,11 +542,14 @@ export default function PosPage() {
                 </p>
               ) : (
                 cart.map((line) => {
-                  const med = medicines.find((m) => m.id === line.medicineId);
-                  if (!med) return null;
+                  const med = findMed(line.medicineId);
+                  const option = optionFor(line);
+                  if (!med || !option) return null;
+                  const key = lineKey(line);
+                  const options = sellOptions(med);
                   return (
                     <div
-                      key={line.medicineId}
+                      key={key}
                       className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-gray-50 dark:bg-[#151b2b]"
                     >
                       {med.imageUrl && (
@@ -481,14 +561,33 @@ export default function PosPage() {
                       )}
                       <div className="min-w-0 flex-1">
                         <p className="text-xs font-semibold text-gray-900 dark:text-slate-100 truncate">{med.name}</p>
-                        <p className="text-[11px] text-gray-500 dark:text-slate-400">
-                          {formatMoney(med.sellingPrice, cur)} × {line.quantity}
-                        </p>
+                        <div className="flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-slate-400">
+                          {options.length > 1 ? (
+                            <select
+                              value={line.sellUnitId ?? ""}
+                              onChange={(e) => changeUnit(key, e.target.value || null)}
+                              className="h-6 px-1 rounded-md text-[11px] bg-white dark:bg-[#0f1117] border border-black/10 dark:border-white/10 text-gray-700 dark:text-slate-200"
+                              title="Unit sold"
+                            >
+                              {options.map((o) => (
+                                <option key={o.id ?? "base"} value={o.id ?? ""}>
+                                  {o.name}
+                                  {o.baseQuantity > 1 ? ` (${o.baseQuantity})` : ""}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span>{option.name}</span>
+                          )}
+                          <span className="truncate">
+                            {formatMoney(option.sellingPrice, cur)} × {line.quantity}
+                          </span>
+                        </div>
                       </div>
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => updateQty(line.medicineId, -1)}
+                          onClick={() => updateQty(key, -1)}
                           className="w-6 h-6 rounded-lg bg-white dark:bg-[#0f1117] border border-black/10 dark:border-white/10 flex items-center justify-center text-gray-600 dark:text-slate-300"
                         >
                           <Minus className="h-3 w-3" />
@@ -498,14 +597,14 @@ export default function PosPage() {
                         </span>
                         <button
                           type="button"
-                          onClick={() => updateQty(line.medicineId, 1)}
+                          onClick={() => updateQty(key, 1)}
                           className="w-6 h-6 rounded-lg bg-white dark:bg-[#0f1117] border border-black/10 dark:border-white/10 flex items-center justify-center text-gray-600 dark:text-slate-300"
                         >
                           <Plus className="h-3 w-3" />
                         </button>
                         <button
                           type="button"
-                          onClick={() => updateQty(line.medicineId, -line.quantity)}
+                          onClick={() => updateQty(key, -line.quantity)}
                           className="ml-1 text-gray-400 hover:text-red-500"
                         >
                           <Trash2 className="h-3.5 w-3.5" />

@@ -13,6 +13,7 @@ import {
 import { usePharma } from "@/components/pharma/pharma-provider";
 import { InventoryTabs, type InventoryTabCounts } from "@/components/pharma/inventory-tabs";
 import {
+  NoExpiryField,
   NumberInput,
   PageHeader,
   SearchField,
@@ -37,6 +38,8 @@ type AdjustableMedicine = {
   name: string;
   sku: string;
   unit: string;
+  /** The product does not expire: new batches get no expiry date. */
+  noExpiry: boolean;
   batches: AdjustableBatch[];
 };
 
@@ -84,6 +87,8 @@ export default function StockAdjustmentsPage() {
   const [mode, setMode] = useState<"add" | "remove">("remove");
   const [qty, setQty] = useState(1);
   const [reason, setReason] = useState("Physical stock count correction");
+  const [newBatchNumber, setNewBatchNumber] = useState("");
+  const [newBatchExpiry, setNewBatchExpiry] = useState("");
 
   const [search, setSearch] = useState("");
   const [direction, setDirection] = useState<"all" | "increase" | "decrease">("all");
@@ -141,27 +146,39 @@ export default function StockAdjustmentsPage() {
     [medicines, medicineId]
   );
   const batches = selectedMed?.batches ?? [];
+  const NEW_BATCH = "__new__";
+  // A medicine with no batches can only receive stock as a new batch.
+  const isNewBatch = batchId === NEW_BATCH || batches.length === 0;
   const activeBatch = useMemo(
-    () => batches.find((b) => b.id === batchId) ?? batches[0] ?? null,
-    [batches, batchId]
+    () => (isNewBatch ? null : batches.find((b) => b.id === batchId) ?? batches[0] ?? null),
+    [batches, batchId, isNewBatch]
   );
+  const effectiveMode = isNewBatch ? "add" : mode;
 
-  const delta = mode === "add" ? qty : -qty;
-  const projectedQty = activeBatch ? activeBatch.quantity + delta : 0;
+  const delta = effectiveMode === "add" ? qty : -qty;
+  const projectedQty = activeBatch ? activeBatch.quantity + delta : isNewBatch ? delta : 0;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!canAdjust || !selectedMed || !activeBatch || qty <= 0 || submitting) return;
+    if (!canAdjust || !selectedMed || (!activeBatch && !isNewBatch) || qty <= 0 || submitting) return;
     setErrorMsg("");
     setSavedMsg("");
+    if (isNewBatch && !selectedMed.noExpiry && !newBatchExpiry) {
+      setErrorMsg(
+        `Enter the expiry date of the new ${selectedMed.name} stock. If this product does not expire, mark it as "does not expire" on the medicine first.`
+      );
+      return;
+    }
     setSubmitting(true);
     try {
-      const body = {
-        medicineId: selectedMed.id,
-        batchId: activeBatch.id,
-        delta,
-        reason: reason.trim(),
-      };
+      const body = activeBatch
+        ? { medicineId: selectedMed.id, batchId: activeBatch.id, delta, reason: reason.trim() }
+        : {
+            medicineId: selectedMed.id,
+            newBatch: { batchNumber: newBatchNumber.trim(), expiryDate: selectedMed.noExpiry ? "" : newBatchExpiry },
+            delta,
+            reason: reason.trim(),
+          };
       const api = typeof window !== "undefined" ? window.pharmaAPI : undefined;
       if (api) {
         const res = await api.inventory.adjustStock(body);
@@ -177,8 +194,15 @@ export default function StockAdjustmentsPage() {
       }
 
       setSavedMsg(
-        `Adjusted ${selectedMed.name} (${activeBatch.batchNumber}) by ${delta > 0 ? `+${delta}` : delta} ${selectedMed.unit}.`
+        activeBatch
+          ? `Adjusted ${selectedMed.name} (${activeBatch.batchNumber}) by ${delta > 0 ? `+${delta}` : delta} ${selectedMed.unit}.`
+          : `Added a new batch of ${delta} ${selectedMed.unit} for ${selectedMed.name}.`
       );
+      if (!activeBatch) {
+        setNewBatchNumber("");
+        setNewBatchExpiry("");
+        setBatchId("");
+      }
       await Promise.all([loadAdjustments(), refreshFromBackend()]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to apply stock adjustment.");
@@ -278,7 +302,7 @@ export default function StockAdjustmentsPage() {
               className={`${selectClass} w-full`}
             >
               {medicines.length === 0 ? (
-                <option value="">No medicines with batches available</option>
+                <option value="">No medicines available</option>
               ) : (
                 medicines.map((m) => (
                   <option key={m.id} value={m.id}>
@@ -292,26 +316,59 @@ export default function StockAdjustmentsPage() {
           <div>
             <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">Batch</label>
             <select
-              value={activeBatch?.id ?? ""}
+              value={isNewBatch ? NEW_BATCH : activeBatch?.id ?? ""}
               onChange={(e) => setBatchId(e.target.value)}
-              disabled={!canAdjust || batches.length === 0}
+              disabled={!canAdjust || !selectedMed}
               className={`${selectClass} w-full`}
             >
               {batches.map((b) => (
                 <option key={b.id} value={b.id}>
-                  {b.batchNumber} ({b.quantity} units · exp {b.expiryDate})
+                  {b.batchNumber} ({b.quantity} units · {b.expiryDate ? `exp ${b.expiryDate}` : "no expiry"})
                 </option>
               ))}
+              <option value={NEW_BATCH}>+ New batch (add stock)</option>
             </select>
           </div>
+
+          {isNewBatch && selectedMed && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">Batch number (optional)</label>
+                <input
+                  value={newBatchNumber}
+                  onChange={(e) => setNewBatchNumber(e.target.value)}
+                  placeholder="Blank = auto-generate"
+                  disabled={!canAdjust}
+                  className={inputClass}
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">
+                  Expiry date{selectedMed.noExpiry ? "" : " *"}
+                </label>
+                {selectedMed.noExpiry ? (
+                  <NoExpiryField />
+                ) : (
+                  <input
+                    type="date"
+                    value={newBatchExpiry}
+                    onChange={(e) => setNewBatchExpiry(e.target.value)}
+                    required
+                    disabled={!canAdjust}
+                    className={inputClass}
+                  />
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="text-xs font-medium text-gray-600 dark:text-slate-400 mb-1 block">Type</label>
               <select
-                value={mode}
+                value={effectiveMode}
                 onChange={(e) => setMode(e.target.value as "add" | "remove")}
-                disabled={!canAdjust}
+                disabled={!canAdjust || isNewBatch}
                 className={`${selectClass} w-full`}
               >
                 <option value="remove">Deduct (-)</option>
@@ -332,11 +389,11 @@ export default function StockAdjustmentsPage() {
             </div>
           </div>
 
-          {activeBatch && (
+          {(activeBatch || (isNewBatch && selectedMed)) && (
             <div className="rounded-lg bg-gray-50 dark:bg-[#0b1120] border border-black/5 dark:border-white/5 px-3 py-2 text-xs flex items-center justify-between">
               <span className="text-gray-500 dark:text-slate-400">Batch count preview</span>
               <span className={`font-semibold tabular-nums ${projectedQty < 0 ? "text-red-500" : "text-gray-900 dark:text-slate-100"}`}>
-                {activeBatch.quantity} → {projectedQty} {selectedMed?.unit}
+                {activeBatch ? activeBatch.quantity : 0} → {projectedQty} {selectedMed?.unit}
               </span>
             </div>
           )}
@@ -355,7 +412,7 @@ export default function StockAdjustmentsPage() {
 
           <button
             type="submit"
-            disabled={!canAdjust || !selectedMed || !activeBatch || projectedQty < 0 || submitting}
+            disabled={!canAdjust || !selectedMed || (!activeBatch && !isNewBatch) || projectedQty < 0 || submitting}
             className={primaryBtnClass}
           >
             {submitting ? "Applying..." : "Apply Adjustment"}

@@ -31,7 +31,9 @@ type FormMedicine = {
   sku: string;
   category: string;
   unit: string;
+  /** Cost per base unit. */
   costPrice: number;
+  sellUnits?: Array<{ id: string; name: string; baseQuantity: number }>;
   reorderLevel: number;
   currentStock: number;
 };
@@ -44,11 +46,22 @@ type FormDataPayload = {
   currency: string;
 };
 
+/** sellUnitId null = ordered in the medicine's base unit; otherwise in one of its packs (e.g. Box). */
 type OrderLine = {
   medicineId: string;
+  sellUnitId: string | null;
   orderedQty: number;
+  /** Cost of one ordered unit (e.g. one box). */
   unitCost: number;
 };
+
+function packSize(med: FormMedicine | undefined, sellUnitId: string | null): number {
+  return med?.sellUnits?.find((u) => u.id === sellUnitId)?.baseQuantity ?? 1;
+}
+
+function defaultCost(med: FormMedicine | undefined, sellUnitId: string | null): number {
+  return Number(((med?.costPrice ?? 0) * packSize(med, sellUnitId)).toFixed(2));
+}
 
 export default function NewPurchasePage() {
   const router = useRouter();
@@ -103,7 +116,7 @@ export default function NewPurchasePage() {
         setItems((prev) => {
           if (prev.length > 0) return prev;
           const firstMed = nextData!.medicines[0];
-          return firstMed ? [{ medicineId: firstMed.id, orderedQty: 20, unitCost: firstMed.costPrice }] : [];
+          return firstMed ? [{ medicineId: firstMed.id, sellUnitId: null, orderedQty: 20, unitCost: firstMed.costPrice }] : [];
         });
       }
     } catch (err) {
@@ -130,7 +143,7 @@ export default function NewPurchasePage() {
   function addLine() {
     const unusedMed = medicines.find((m) => !items.some((i) => i.medicineId === m.id)) ?? medicines[0];
     if (!unusedMed) return;
-    setItems((prev) => [...prev, { medicineId: unusedMed.id, orderedQty: 10, unitCost: unusedMed.costPrice }]);
+    setItems((prev) => [...prev, { medicineId: unusedMed.id, sellUnitId: null, orderedQty: 10, unitCost: unusedMed.costPrice }]);
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -169,7 +182,9 @@ export default function NewPurchasePage() {
 
       await refreshFromBackend();
       setPaidAmount(0);
-      setItems(medicines[0] ? [{ medicineId: medicines[0].id, orderedQty: 10, unitCost: medicines[0].costPrice }] : []);
+      setItems(
+        medicines[0] ? [{ medicineId: medicines[0].id, sellUnitId: null, orderedQty: 10, unitCost: medicines[0].costPrice }] : []
+      );
       setSubmitting(false);
       router.push(`/dashboard/purchases/${createdPo.id}`);
     } catch (err) {
@@ -295,7 +310,7 @@ export default function NewPurchasePage() {
                     key={idx}
                     className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end p-3 rounded-xl bg-gray-50 dark:bg-[#151b2b]"
                   >
-                    <div className="sm:col-span-5">
+                    <div className="sm:col-span-4">
                       <label className="text-[11px] text-gray-500 mb-1 block">
                         Medicine {selectedMed ? `(${selectedMed.currentStock} ${selectedMed.unit} on hand)` : ""}
                       </label>
@@ -305,7 +320,9 @@ export default function NewPurchasePage() {
                           const med = medicines.find((m) => m.id === e.target.value);
                           setItems((prev) =>
                             prev.map((p, i) =>
-                              i === idx ? { ...p, medicineId: e.target.value, unitCost: med?.costPrice ?? p.unitCost } : p
+                              i === idx
+                                ? { ...p, medicineId: e.target.value, sellUnitId: null, unitCost: med?.costPrice ?? p.unitCost }
+                                : p
                             )
                           );
                         }}
@@ -321,6 +338,29 @@ export default function NewPurchasePage() {
                       </select>
                     </div>
                     <div className="sm:col-span-2">
+                      <label className="text-[11px] text-gray-500 mb-1 block">Order in</label>
+                      <select
+                        value={line.sellUnitId ?? ""}
+                        onChange={(e) => {
+                          const nextUnitId = e.target.value || null;
+                          setItems((prev) =>
+                            prev.map((p, i) =>
+                              i === idx ? { ...p, sellUnitId: nextUnitId, unitCost: defaultCost(selectedMed, nextUnitId) } : p
+                            )
+                          );
+                        }}
+                        disabled={!canCreate || !selectedMed?.sellUnits?.length}
+                        className={`${selectClass} w-full`}
+                      >
+                        <option value="">{selectedMed?.unit ?? "Unit"}</option>
+                        {(selectedMed?.sellUnits ?? []).map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.name} ({u.baseQuantity})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-1">
                       <label className="text-[11px] text-gray-500 mb-1 block">Qty</label>
                       <NumberInput
                         min={1}
@@ -337,7 +377,9 @@ export default function NewPurchasePage() {
                       />
                     </div>
                     <div className="sm:col-span-2">
-                      <label className="text-[11px] text-gray-500 mb-1 block">Unit Cost ({cur})</label>
+                      <label className="text-[11px] text-gray-500 mb-1 block">
+                        Cost per {selectedMed?.sellUnits?.find((u) => u.id === line.sellUnitId)?.name ?? selectedMed?.unit ?? "unit"} ({cur})
+                      </label>
                       <NumberInput
                         min={0}
                         value={line.unitCost}
@@ -351,7 +393,12 @@ export default function NewPurchasePage() {
                       />
                     </div>
                     <div className="sm:col-span-2 text-right">
-                      <span className="text-[11px] text-gray-400 block">Subtotal</span>
+                      <span className="text-[11px] text-gray-400 block">
+                        Subtotal
+                        {packSize(selectedMed, line.sellUnitId) > 1
+                          ? ` · ${line.orderedQty * packSize(selectedMed, line.sellUnitId)} ${selectedMed?.unit}`
+                          : ""}
+                      </span>
                       <span className="text-xs font-semibold text-gray-900 dark:text-slate-100 tabular-nums">
                         {formatMoney(line.orderedQty * line.unitCost, cur)}
                       </span>
