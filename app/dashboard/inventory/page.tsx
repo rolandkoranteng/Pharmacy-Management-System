@@ -151,7 +151,7 @@ export default function InventoryOverviewPage() {
       <PageHeader
         icon={<Boxes className="h-5 w-5" />}
         title="Inventory Management"
-        description="Real-time SQLite branch stock levels, batch cost valuation, expiry tracking, and stock status."
+        description="Real-time SQLite branch stock levels, retail stock valuation, expiry tracking, and stock status."
         actions={
           <>
             <button type="button" onClick={() => void loadOverview()} className={secondaryBtnClass}>
@@ -188,9 +188,9 @@ export default function InventoryOverviewPage() {
         <StatCard
           icon={<Wallet className="h-5 w-5 text-emerald-500" />}
           iconBg="bg-emerald-50 dark:bg-emerald-500/10"
-          label="Stock Cost Valuation"
-          value={formatMoney(summary?.totalCostValuation ?? 0, cur)}
-          sub={`Retail value: ${formatMoney(summary?.totalRetailValuation ?? 0, cur)}`}
+          label="Stock Retail Valuation"
+          value={formatMoney(summary?.totalRetailValuation ?? 0, cur)}
+          sub={`Cost value: ${formatMoney(summary?.totalCostValuation ?? 0, cur)}`}
         />
         <StatCard
           icon={<AlertTriangle className="h-5 w-5 text-amber-500" />}
@@ -260,7 +260,7 @@ export default function InventoryOverviewPage() {
                 <th className="p-3.5">On Hand</th>
                 <th className="p-3.5">Reorder Level</th>
                 <th className="p-3.5">Status</th>
-                <th className="p-3.5 pr-5 text-right">Stock Cost Value</th>
+                <th className="p-3.5 pr-5 text-right">Stock Retail Value</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-black/5 dark:divide-white/5 text-sm">
@@ -336,7 +336,7 @@ export default function InventoryOverviewPage() {
                       />
                     </td>
                     <td className="p-3.5 pr-5 text-right font-semibold text-gray-900 dark:text-slate-100 tabular-nums">
-                      {formatMoney(med.stockCostValue, cur)}
+                      {formatMoney(med.stockRetailValue, cur)}
                     </td>
                   </tr>
                 ))

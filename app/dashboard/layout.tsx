@@ -32,6 +32,7 @@ import {
 import { ThemeToggle } from "@/components/theme-toggle";
 import { PharmaCareLogo } from "@/components/pharma/pharmacare-logo";
 import { usePharma } from "@/components/pharma/pharma-provider";
+import { UpdateNotice } from "@/components/pharma/update-notice";
 
 type NavChild = { label: string; href: string };
 type NavGroup = {
@@ -703,6 +704,8 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
           {children}
         </main>
       </div>
+
+      <UpdateNotice />
 
       {/* Ctrl+K Quick Search Modal */}
       {searchOpen && (

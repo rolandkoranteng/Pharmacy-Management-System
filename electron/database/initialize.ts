@@ -57,6 +57,33 @@ function splitSqlStatements(sql: string): string[] {
   return statements;
 }
 
+/** Snapshots taken before migrations that are kept; older ones are deleted. */
+const MIGRATION_BACKUP_KEEP = 5;
+
+/** Saves a copy of the database before an update changes its structure. Throws if the copy cannot be made. */
+async function backupBeforeMigrations(prisma: Awaited<ReturnType<typeof getPrisma>>): Promise<void> {
+  const dir = path.join(resolveDefaultBackupDir(), "safety");
+  const prefix = "pharmacare-before-update-";
+  try {
+    ensureDirectory(dir);
+    const dest = path.join(dir, `${prefix}${new Date().toISOString().replace(/[:.]/g, "-")}.db`);
+    await prisma.$executeRawUnsafe(`VACUUM INTO '${dest.replace(/\\/g, "/").replace(/'/g, "''")}';`);
+  } catch (err) {
+    throw new Error(
+      `PharmaCare could not back up your data before updating the database, so nothing was changed. ` +
+        `Check that the disk has free space, then open PharmaCare again. (${err instanceof Error ? err.message : String(err)})`
+    );
+  }
+  const old = fs.readdirSync(dir).filter((f) => f.startsWith(prefix)).sort().reverse().slice(MIGRATION_BACKUP_KEEP);
+  for (const name of old) {
+    try {
+      fs.unlinkSync(path.join(dir, name));
+    } catch {
+      // Locked file: try again next time.
+    }
+  }
+}
+
 let initializedDbPath: string | null = null;
 let initInFlight: Promise<{ dbPath: string; appliedMigrations: string[] }> | null = null;
 
@@ -144,6 +171,14 @@ export async function initializeDatabase(): Promise<{ dbPath: string; appliedMig
     .filter((d) => d.isDirectory())
     .map((d) => d.name)
     .sort();
+
+  const hasPending = migrationFolders.some(
+    (folder) => !appliedSet.has(folder) && fs.existsSync(path.join(migrationsDir, folder, "migration.sql"))
+  );
+  // A new install has no applied migrations and nothing to protect.
+  if (hasPending && appliedSet.size > 0) {
+    await backupBeforeMigrations(prisma);
+  }
 
   const newlyApplied: string[] = [];
 

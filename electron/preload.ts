@@ -142,6 +142,17 @@ const pharmaAPI = {
     chooseDirectory: () => invoke("backup:chooseDirectory"),
     chooseFile: () => invoke("backup:chooseFile"),
   },
+  updates: {
+    getStatus: () => invoke("updates:getStatus"),
+    install: () => invoke("updates:install"),
+    onReady: (callback: (status: unknown) => void) => {
+      const listener = (_event: unknown, status: unknown) => callback(status);
+      ipcRenderer.on("updates:ready", listener);
+      return () => {
+        ipcRenderer.removeListener("updates:ready", listener);
+      };
+    },
+  },
 };
 
 contextBridge.exposeInMainWorld("pharmaAPI", pharmaAPI);

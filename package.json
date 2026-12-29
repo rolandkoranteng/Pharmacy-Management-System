@@ -1,6 +1,6 @@
 {
   "name": "pharmacare",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "100% Offline Pharmacy Management System for Windows",
   "private": true,
   "main": "dist-electron/main.js",
@@ -29,6 +29,7 @@
     "class-variance-authority": "^0.7.1",
     "cn": "^0.4.0",
     "date-fns": "^4.4.0",
+    "electron-updater": "^6.8.11",
     "lucide-react": "^1.54.0",
     "motion": "^14.0.0",
     "next": "16.4.6",
@@ -64,6 +65,11 @@
   "build": {
     "appId": "com.pharmacare.desktop",
     "productName": "PharmaCare",
+    "publish": {
+      "provider": "github",
+      "owner": "rolandkoranteng",
+      "repo": "pharmacare-releases"
+    },
     "directories": {
       "output": "release",
       "buildResources": "build"

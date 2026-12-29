@@ -105,6 +105,20 @@ Run inside `stackly/`:
 
 ---
 
+## Releasing an Update
+
+Installed copies check the public `pharmacare-releases` GitHub repository 30 seconds after opening and every 4 hours. They download a new version in the background and install it on "Restart to update" or when the app is closed. Versions before 1.0.1 have no updater and need one manual install.
+
+1. Raise the version: `npm version patch --no-git-tag-version`. Devices ignore a release whose version is not higher.
+2. Run `npm test`, then `npm run dist:win`.
+3. Install `release/PharmaCare-Setup.exe` on a test computer and check it.
+4. In `pharmacare-releases`, create a release tagged `v` plus the version (for example `v1.0.2`) and attach these files from `release/`: `PharmaCare-Setup.exe`, `PharmaCare-Setup.exe.blockmap`, `latest.yml`. All three must come from the same build.
+5. Publish it as the latest release, not a draft or pre-release.
+
+To undo a bad release, publish a fixed version with a higher number. Never edit a migration that has shipped. Before applying new migrations, the app saves a copy of the database in `%APPDATA%\PharmaCare\backups\safety`. Update activity is logged in `%APPDATA%\PharmaCare\logs\startup.log`.
+
+---
+
 ## Project Structure
 
 ```text

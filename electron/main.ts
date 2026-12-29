@@ -14,6 +14,7 @@ import { registerPurchasesIpc } from "./ipc/purchases.ipc";
 import { registerSalesIpc } from "./ipc/sales.ipc";
 import { BackupService } from "./services/backup.service";
 import { AuthenticationService } from "./services/auth.service";
+import { startUpdater } from "./updater";
 
 let mainWindow: BrowserWindow | null = null;
 let nextServerProc: Electron.UtilityProcess | null = null;
@@ -46,7 +47,8 @@ function getFreePort(): Promise<number> {
   });
 }
 
-function waitForHttpReady(url: string, timeoutMs = 20000): Promise<void> {
+// The first start after an install or update can be slow while Windows scans the new files.
+function waitForHttpReady(url: string, timeoutMs = 90000): Promise<void> {
   const started = Date.now();
   return new Promise((resolve, reject) => {
     const probe = () => {
@@ -59,9 +61,9 @@ function waitForHttpReady(url: string, timeoutMs = 20000): Promise<void> {
         }
       });
       req.on("error", retry);
-      req.setTimeout(1500, () => {
-        req.destroy();
-        retry();
+      // destroy(err) emits "error", which retries once. Retrying here too would double the requests each time.
+      req.setTimeout(5000, () => {
+        req.destroy(new Error("Timed out"));
       });
     };
 
@@ -189,6 +191,7 @@ if (!singleInstance) {
       registerPurchasesIpc();
       registerOperationsIpc();
       registerBackupIpc(() => mainWindow);
+      startUpdater(() => mainWindow, logStartup);
 
       resolvedBaseUrl = await startBundledFrontendServer();
       logStartup(`Frontend server ready at ${resolvedBaseUrl}. Creating BrowserWindow...`);

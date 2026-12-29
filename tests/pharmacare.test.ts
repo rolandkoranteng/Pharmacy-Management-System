@@ -601,6 +601,7 @@ describe("PharmaCare Offline Backend Integration Suite", () => {
     expect(amox).toBeDefined();
     expect(amox.stockStatus).toBe("in-stock");
     expect(amox.stockCostValue).toBeGreaterThan(0);
+    expect(amox.stockRetailValue).toBeCloseTo(amox.sellableStock * amox.sellingPrice, 2);
 
     const lowOrOut = await InventoryService.getStockOverview({ status: "low-stock" });
     expect(lowOrOut.items.every((i) => i.onHand <= i.reorderLevel)).toBe(true);

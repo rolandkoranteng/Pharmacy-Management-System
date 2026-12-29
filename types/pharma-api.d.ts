@@ -14,6 +14,8 @@ export type DesktopUser = {
   lastLoginAt?: string | null;
 };
 
+export type DesktopUpdateStatus = { currentVersion: string; readyVersion: string | null };
+
 export interface PharmaDesktopAPI {
   auth: {
     getSetupStatus: () => Promise<IpcResponse<{ needsSetup: boolean; userCount: number }>>;
@@ -389,6 +391,11 @@ export interface PharmaDesktopAPI {
     restore: (filePath: string) => Promise<IpcResponse<{ restoredFrom: string; safetyBackupPath: string }>>;
     chooseDirectory: () => Promise<IpcResponse<string | null>>;
     chooseFile: () => Promise<IpcResponse<string | null>>;
+  };
+  updates: {
+    getStatus: () => Promise<IpcResponse<DesktopUpdateStatus>>;
+    install: () => Promise<IpcResponse<{ ok: true }>>;
+    onReady: (callback: (status: DesktopUpdateStatus) => void) => () => void;
   };
 }
 
