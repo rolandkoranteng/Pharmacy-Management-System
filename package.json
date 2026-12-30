@@ -1,6 +1,6 @@
 {
   "name": "pharmacare",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "100% Offline Pharmacy Management System for Windows",
   "private": true,
   "main": "dist-electron/main.js",
@@ -102,7 +102,10 @@
       {
         "from": "node_modules/.prisma",
         "to": "node_modules/.prisma",
-        "filter": ["**/*", "!**/*.tmp*"]
+        "filter": [
+          "**/*",
+          "!**/*.tmp*"
+        ]
       },
       {
         "from": "node_modules/@prisma/client",
@@ -129,6 +132,7 @@
       "icon": "build/icon.ico"
     },
     "nsis": {
+      "include": "installer/installer.nsh",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "artifactName": "PharmaCare-Setup.exe",
